@@ -2313,6 +2313,9 @@ struct AppConfig: Codable, Equatable {
     var meetingJoinDefaultAction: MeetingJoinDefaultAction = .fallback
     var showMeetingDetectionNotification: Bool = true
     var meetingAutoStopEnabled: Bool = false
+    /// Start recording a detected meeting without the prompt when the detection is
+    /// strong (`MeetingAutoRecordPolicy`). Weaker detections still prompt.
+    var autoRecordDetectedMeetings: Bool = false
     var mutedMeetingDetectionAppBundleIDs: [String] = []
     var meetingRecordingSavePolicy: MeetingRecordingSavePolicy = .never
     var meetingRecordingFileFormat: String = MeetingRecordingFileFormat.m4a.rawValue
@@ -2529,6 +2532,7 @@ struct AppConfig: Codable, Equatable {
         case meetingJoinDefaultAction = "meeting_join_default_action"
         case showMeetingDetectionNotification = "show_meeting_detection_notification"
         case meetingAutoStopEnabled = "meeting_auto_stop_enabled"
+        case autoRecordDetectedMeetings = "auto_record_detected_meetings"
         case mutedMeetingDetectionAppBundleIDs = "muted_meeting_detection_app_bundle_ids"
         case meetingRecordingSavePolicy = "meeting_recording_save_policy"
         case meetingRecordingFileFormat = "meeting_recording_file_format"
@@ -2759,6 +2763,8 @@ struct AppConfig: Codable, Equatable {
             .decode(Bool.self, forKey: .zoomMeetingAutoStopEnabled)
         meetingAutoStopEnabled = (try? c.decode(Bool.self, forKey: .meetingAutoStopEnabled))
             ?? legacyAutoStop ?? defaults.meetingAutoStopEnabled
+        autoRecordDetectedMeetings = (try? c.decode(Bool.self, forKey: .autoRecordDetectedMeetings))
+            ?? defaults.autoRecordDetectedMeetings
         mutedMeetingDetectionAppBundleIDs = (try? c.decode([String].self, forKey: .mutedMeetingDetectionAppBundleIDs)) ?? defaults.mutedMeetingDetectionAppBundleIDs
         meetingRecordingSavePolicy = (try? c.decode(MeetingRecordingSavePolicy.self, forKey: .meetingRecordingSavePolicy)) ?? defaults.meetingRecordingSavePolicy
         let decodedMeetingRecordingFileFormat = (try? c.decode(String.self, forKey: .meetingRecordingFileFormat))
