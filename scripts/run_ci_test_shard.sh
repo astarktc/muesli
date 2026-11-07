@@ -303,6 +303,7 @@ case "${shard}" in
       SpeakerNameResolverTests
       MeetingSpeakerAttributionStoreTests
       MeetingSpeakerIntegrationTests
+      MeetingAutoRecordPolicyTests
       MeetingDetectorTests
       MeetingParticipantStoreTests
       MeetingProcessingStageTests
