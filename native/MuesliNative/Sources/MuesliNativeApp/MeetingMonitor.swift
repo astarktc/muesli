@@ -81,6 +81,15 @@ final class MeetingMonitor {
         }
     }
 
+    /// Whether an app other than Muesli holds the microphone, by Control Center's sensor
+    /// attribution (the call, while it is still open). False while the monitor is stopped.
+    var otherAppHoldsMicrophone: Bool {
+        !MeetingMediaSignalFilter.externalMicBundleIDs(
+            sensorAttributionMonitor.snapshot(),
+            selfBundleID: Bundle.main.bundleIdentifier ?? "com.muesli.app"
+        ).isEmpty
+    }
+
     func refreshState(trigger: MeetingDetectionTrigger = .manualRefresh) {
         scheduleEvaluation(trigger)
     }

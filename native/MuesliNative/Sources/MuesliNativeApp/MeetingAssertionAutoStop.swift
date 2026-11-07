@@ -216,7 +216,14 @@ final class MeetingAutoStopObserver {
         self.monitorNetwork = monitorNetwork
     }
 
-    func start(target: MeetingAssertionTarget, isEligible: @escaping @MainActor () -> Bool, onStop: @escaping @MainActor () -> Bool) {
+    /// `onAssertionObserved` runs when the observer first sees the call's assertion, again after
+    /// each reset (a pause, a wake): the moment `hasObservedAssertion` turns true.
+    func start(
+        target: MeetingAssertionTarget,
+        isEligible: @escaping @MainActor () -> Bool,
+        onAssertionObserved: @escaping @MainActor () -> Void = {},
+        onStop: @escaping @MainActor () -> Bool
+    ) {
         stop()
         let owner = generation
         if monitorNetwork { startNetworkMonitor(owner: owner) }
@@ -242,7 +249,9 @@ final class MeetingAutoStopObserver {
                     await self.waitForNextPoll()
                     continue
                 }
+                let wasObserved = self.facts.assertionObserved
                 self.facts.observeAssertion(result.map { $0 ? .present : .absent } ?? .unknown, now: self.now())
+                if !wasObserved, self.facts.assertionObserved { onAssertionObserved() }
                 if self.facts.assertionLostAt == nil { self.lastProbeAt = nil }
                 if self.facts.assertionLostAt != nil, self.facts.network == .available,
                    self.lastProbeAt.map({ self.now().timeIntervalSince($0) >= 15 }) ?? true {
