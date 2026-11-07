@@ -416,6 +416,8 @@ public final class MuesliController: NSObject {
     private static let maxDictionarySuggestions = 50
     private static let maxDictionarySuggestionPromptQueue = 10
     private static let dictionarySuggestionLogger = Logger(subsystem: "com.muesli.native", category: "DictionarySuggestion")
+    /// The signal-loss stop's decisions, in the unified log so a live meeting can be checked afterwards.
+    private static let meetingAutoStopLogger = Logger(subsystem: "com.muesli.native", category: "MeetingAutoStop")
     private static let pendingDictionaryCorrectionAccessibilityEnableKey = "dictionaryCorrectionPrompts.pendingAccessibilityEnable"
     private static let pendingDictionaryCorrectionAccessibilityRequestedAtKey = "dictionaryCorrectionPrompts.pendingAccessibilityRequestedAt"
     private static let pendingDictionaryCorrectionAccessibilityRequestProcessIDKey = "dictionaryCorrectionPrompts.pendingAccessibilityRequestProcessID"
@@ -9057,7 +9059,7 @@ public final class MuesliController: NSObject {
                             )
                         }
                         guard !entries.isEmpty else { return }
-                        self.noteMeetingTranscriptActivity()
+                        self.noteMeetingTranscriptActivity(channel: MeetingTranscriptChannel(liveSpeaker: speaker))
                         do {
                             try self.dictationStore.appendLiveTranscriptCheckpoints(meetingID: meetingID, entries: entries)
                         } catch {
@@ -9089,7 +9091,7 @@ public final class MuesliController: NSObject {
                             self.appState.liveMeetingPartialOthers = tail
                         }
                         if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.noteMeetingTranscriptActivity()
+                            self.noteMeetingTranscriptActivity(channel: MeetingTranscriptChannel(liveSpeaker: speaker))
                         }
                         self.indicator.updateMeetingTranscript(
                             transcript: self.appState.liveMeetingTranscript,
@@ -9220,7 +9222,9 @@ public final class MuesliController: NSObject {
                 try checkMeetingStartStillCurrent(owner)
                 guard meetingSession.capturePhase.isRecording else { throw CancellationError() }
                 checkMeetingClamshellMicrophone(owner: owner)
+                let sourceWasSeenBeforeStart = activeMeetingAutoStop.lastSeenAt != nil
                 activeMeetingAutoStop.markRecordingStarted(now: Date())
+                logMeetingSourceObservedIfFirst(sourceWasSeen: sourceWasSeenBeforeStart)
                 syncMeetingAssertionAutoStop()
                 if activeMeetingSignalLossResponse == .transcriptInactivity {
                     noteMeetingTranscriptActivity()
@@ -11184,7 +11188,9 @@ public final class MuesliController: NSObject {
         if activeMeetingAutoStop.isArmed,
            isStartingMeetingRecording,
            !isStoppingMeetingRecording {
+            let boundApp = activeMeetingAutoStop.source?.sourceBundleID
             activeMeetingAutoStop.observeBeforeRecordingStarted(candidate: candidate)
+            logMeetingSourceReboundIfChanged(from: boundApp)
             return
         }
 
@@ -11208,11 +11214,16 @@ public final class MuesliController: NSObject {
             meetingSignalLossPromptState.markSourceRecovered()
             dismissMeetingSignalLossPromptIfVisible(for: activeMeetingID)
         }
-        if activeMeetingAutoStop.observe(
+        let sourceWasSeen = activeMeetingAutoStop.lastSeenAt != nil
+        let boundApp = activeMeetingAutoStop.source?.sourceBundleID
+        let sourceLost = activeMeetingAutoStop.observe(
             candidate: candidate,
             now: now,
             gracePeriod: meetingAutoStopGracePeriod
-        ) {
+        )
+        logMeetingSourceObservedIfFirst(sourceWasSeen: sourceWasSeen)
+        logMeetingSourceReboundIfChanged(from: boundApp)
+        if sourceLost {
             if meetingAutoStopObserver?.hasObservedAssertion != true {
                 presentMeetingSignalLossPromptIfNeeded()
             }
@@ -11253,7 +11264,10 @@ public final class MuesliController: NSObject {
                 && self.activeMeetingSession?.isPaused == false
                 && !self.isStoppingMeetingRecording
         }
-        observer.start(target: target, isEligible: isEligible, onStop: { [weak self] in
+        observer.start(target: target, isEligible: isEligible, onAssertionObserved: { [weak self] in
+            guard let self, isEligible() else { return }
+            self.handOffMeetingSignalLossStop()
+        }, onStop: { [weak self] in
             guard let self, isEligible() else { return false }
             self.stopMeetingRecording()
             return true
@@ -11272,7 +11286,8 @@ public final class MuesliController: NSObject {
         meetingNotification.close()
     }
 
-    private func noteMeetingTranscriptActivity() {
+    /// `channel` is nil when the recording starts or resumes rather than for speech.
+    private func noteMeetingTranscriptActivity(channel: MeetingTranscriptChannel? = nil) {
         guard activeMeetingSession?.isRecording == true,
               activeMeetingSession?.isPaused == false,
               !isStoppingMeetingRecording else { return }
@@ -11280,11 +11295,18 @@ public final class MuesliController: NSObject {
         if usesInactivityReminder {
             meetingSignalLossPromptState.markSourceRecovered()
         }
-        meetingSignalLossPromptState.noteTranscriptActivity(now: Date())
+        // The state decides whether this speech means the meeting goes on: a stopping
+        // warning ignores the user's own microphone once no other app (the call) holds it.
+        // It also keeps a closed warning suppressed until the source recovers, unless
+        // speech in the call re-arms a stop.
+        let meetingGoesOn = meetingSignalLossPromptState.noteTranscriptActivity(
+            now: Date(), channel: channel,
+            otherAppHoldsMicrophone: channel == .microphone && meetingMonitor.otherAppHoldsMicrophone
+        )
         let promptID = meetingSignalLossPromptID(for: activeMeetingID)
-        if meetingNotification.isVisible,
+        if meetingGoesOn,
+           meetingNotification.isVisible,
            meetingNotification.currentPromptID == promptID {
-            if !usesInactivityReminder { meetingSignalLossPromptState.markAutoDismissed() }
             meetingNotification.close()
         }
         if usesInactivityReminder { scheduleMeetingInactivityReminder() }
@@ -11311,11 +11333,53 @@ public final class MuesliController: NSObject {
         }
     }
 
+    /// Logs `source_observed` once per recording, at whichever path first sees the call: a
+    /// candidate observed while recording, or one already seen when capture started.
+    private func logMeetingSourceObservedIfFirst(sourceWasSeen: Bool) {
+        guard !sourceWasSeen, activeMeetingAutoStop.lastSeenAt != nil else { return }
+        Self.meetingAutoStopLogger.notice(
+            "source_observed app=\(self.activeMeetingAutoStop.source?.sourceBundleID ?? "nil", privacy: .public)"
+        )
+    }
+
+    /// Logs `source_rebound` when a browser tab's call moves to the provider's own app
+    /// (`MeetingAutoStopPolicy.isNativeAppHandoff`), so its call assertion decides the stop.
+    private func logMeetingSourceReboundIfChanged(from boundApp: String?) {
+        guard let boundApp, let app = activeMeetingAutoStop.source?.sourceBundleID, app != boundApp else { return }
+        Self.meetingAutoStopLogger.notice(
+            "source_rebound from=\(boundApp, privacy: .public) app=\(app, privacy: .public)"
+        )
+    }
+
+    /// Which automatic stop owns the active recording right now: upstream's assertion
+    /// auto-stop for the sources it watches once it has seen the call's assertion, else our
+    /// signal-loss stop when it is on.
+    private var activeMeetingEndStopper: MeetingEndStopper {
+        MeetingAutoStopPolicy.meetingEndStopper(
+            stopRecordingWhenMeetingEnds: config.stopRecordingWhenMeetingEnds,
+            assertionAutoStopEnabled: config.meetingAutoStopEnabled,
+            assertionObserved: meetingAutoStopObserver?.hasObservedAssertion == true,
+            source: activeMeetingAutoStop.source
+        )
+    }
+
+    /// Upstream's observer has just seen the call's assertion: the one moment the stop passes to
+    /// upstream's rule, since `meetingEndStopper` needs that sight and switching the setting on or
+    /// refining the source starts a fresh observer that has not seen it. A stopping warning of ours
+    /// closes then, without counting as the user's answer; later ones stay suppressed while
+    /// upstream's observer has the assertion.
+    private func handOffMeetingSignalLossStop() {
+        guard meetingSignalLossPromptState.noteMeetingEndStopper(activeMeetingEndStopper) else { return }
+        Self.meetingAutoStopLogger.notice("warning_handed_off upstream's auto-stop took over")
+        dismissMeetingSignalLossPromptIfVisible(for: activeMeetingID)
+    }
+
     private func presentMeetingSignalLossPromptIfNeeded() {
+        let response = activeMeetingSignalLossResponse.stoppingWhenMeetingEnds(activeMeetingEndStopper == .signalLoss)
         guard activeMeetingSignalLossResponse != .none,
               meetingSignalLossPromptState.canPresentPrompt,
               !meetingSignalLossPromptState.hasRecentTranscriptActivity(
-                  now: Date(), quietPeriod: MeetingSignalLossPromptState.transcriptQuietPeriod
+                  now: Date(), quietPeriod: MeetingSignalLossPromptState.transcriptQuietPeriod, response: response
               ),
               activeMeetingSession?.isRecording == true,
               activeMeetingSession?.isPaused == false,
@@ -11325,12 +11389,15 @@ public final class MuesliController: NSObject {
         let promptID = meetingSignalLossPromptID(for: meetingID)
         guard meetingNotification.currentPromptID != promptID || !meetingNotification.isVisible else { return }
 
-        meetingSignalLossPromptState.markPromptPresented()
+        meetingSignalLossPromptState.markPromptPresented(response: response)
+        let stopsOnTimeout = meetingSignalLossPromptState.isStopPending
         let didShow = meetingNotification.show(
             promptID: promptID,
             title: activeMeetingSignalLossResponse == .transcriptInactivity
                 ? "Is the meeting still happening?" : "Meeting signal lost",
-            subtitle: "Recording continues. Stop if the meeting ended.",
+            subtitle: stopsOnTimeout
+                ? "Stopping in \(Int(MeetingSignalLossPromptState.notificationDuration)) s. Close this to keep recording."
+                : "Recording continues. Stop if the meeting ended.",
             actionLabel: "Stop Transcribing",
             dismissAfter: MeetingSignalLossPromptState.notificationDuration,
             // MeetingNotificationController uses onStartRecording as its generic
@@ -11346,10 +11413,22 @@ public final class MuesliController: NSObject {
             onAutoDismiss: { [weak self] in
                 guard let self else { return }
                 guard self.activeMeetingID == meetingID else { return }
-                self.meetingSignalLossPromptState.markAutoDismissed()
+                // Only an unanswered stopping warning ends the recording; closing it keeps recording.
+                // A hand-off to upstream's auto-stop closes the warning first; ask again anyway, so
+                // only the stop that owns the recording now can act.
+                guard self.meetingSignalLossPromptState.markTimedOut(),
+                      self.activeMeetingEndStopper == .signalLoss,
+                      self.activeMeetingSession?.isRecording == true,
+                      self.activeMeetingSession?.isPaused == false,
+                      !self.isStoppingMeetingRecording else { return }
+                Self.meetingAutoStopLogger.notice("warning_timed_out stopping recording")
+                self.stopMeetingRecording()
             }
         )
         if !didShow { meetingSignalLossPromptState.markAutoDismissed() }
+        Self.meetingAutoStopLogger.notice(
+            "warning_shown stops_on_timeout=\(stopsOnTimeout, privacy: .public) shown=\(didShow, privacy: .public)"
+        )
     }
 
     private func presentMeetingDetection(_ candidate: MeetingCandidate) {
@@ -15415,6 +15494,13 @@ public final class MuesliController: NSObject {
 
     private func showMeetingEndNotification(title: String) {
         guard isMeetingRecording() else { return }
+        // The scheduled end alone never stops a recording. It must not replace a
+        // signal-loss warning that is about to stop one, or that stop would be lost.
+        if meetingSignalLossPromptState.isStopPending,
+           meetingNotification.isVisible,
+           meetingNotification.currentPromptID == meetingSignalLossPromptID(for: activeMeetingID) {
+            return
+        }
         meetingNotification.show(
             title: "Scheduled time ended",
             subtitle: "\(title) may still be ongoing. Stop when finished.",

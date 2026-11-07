@@ -352,7 +352,14 @@ final class MeetingCandidateResolver {
         guard hasMediaActivity(snapshot) else { return nil }
 
         if let calendarEvent = snapshot.calendarEvent {
-            if let browserMeeting {
+            // A meeting app on the microphone is the call unless the tab shows this event's own room:
+            // opening a Teams link leaves Teams' launcher page in the browser while the app runs the call.
+            let calendarAudioApp = bestCalendarMeetingAudioProcess(from: snapshot.audioInputProcesses)
+            if let browserMeeting,
+               calendarAudioApp == nil
+                || browserMeeting.normalizedID == calendarEvent.meetingURL.flatMap({
+                    MeetingURLNormalizer.normalize($0.absoluteString)?.id
+                }) {
                 let inputProcess = activeInputProcess(for: browserMeeting.bundleID, in: snapshot)
                 let suppressionID = inputProcess == nil ? nil : appAudioSessionID(
                     forBundleID: browserMeeting.bundleID,
@@ -373,7 +380,7 @@ final class MeetingCandidateResolver {
                 )
             }
 
-            if let audioApp = bestCalendarMeetingAudioProcess(from: snapshot.audioInputProcesses) {
+            if let audioApp = calendarAudioApp {
                 let appSessionID = appAudioSessionID(for: audioApp, now: snapshot.now)
                 return candidate(
                     id: "cal:\(calendarEvent.id)",

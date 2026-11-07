@@ -2467,6 +2467,13 @@ struct SettingsView: View {
                     settingsControl("meeting_auto_stop")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
+                settingsCompactRow(
+                    "Stop recording when the meeting signal is lost",
+                    description: "For detected, calendar and joined meetings. Once the call is gone and quiet, the “Meeting signal lost” warning stops recording. You speaking counts only while the call app still holds the microphone, so talk in the room after hang-up does not keep it going. Close it to keep recording. While “Stop recording when a meeting ends” is on, this covers only the meetings that one does not watch, such as Slack huddles."
+                ) {
+                    settingsControl("stop_recording_when_meeting_ends")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Save meeting recording") {
                     settingsControl("recording_policy")
                 }

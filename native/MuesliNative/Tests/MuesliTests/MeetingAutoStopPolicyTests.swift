@@ -8,6 +8,7 @@ private final class MeetingAutoStopObserverHarness {
     var assertion: Bool? = true
     var eligible = true
     var stopCount = 0
+    var observedCount = 0
     var acceptStop = true
     private var pollContinuation: CheckedContinuation<Void, Never>?
     private var probeContinuation: CheckedContinuation<Bool, Never>?
@@ -29,7 +30,9 @@ private final class MeetingAutoStopObserverHarness {
     }
 
     func start(_ observer: MeetingAutoStopObserver) {
-        observer.start(target: .zoom, isEligible: { [self] in eligible }, onStop: { [self] in
+        observer.start(target: .zoom, isEligible: { [self] in eligible }, onAssertionObserved: { [self] in
+            observedCount += 1
+        }, onStop: { [self] in
             stopCount += 1
             return acceptStop
         })
@@ -159,6 +162,27 @@ struct MeetingAutoStopPolicyTests {
         #expect(await harness.waitUntil { harness.waitingForPoll })
         #expect(observer.hasObservedAssertion)
         #expect(harness.stopCount == 0)
+        harness.finish(observer)
+    }
+
+    @Test("the observer reports its first sight of the call's assertion once per observation")
+    @MainActor func reportsFirstObservedAssertion() async {
+        let harness = MeetingAutoStopObserverHarness()
+        harness.assertion = nil
+        let observer = harness.makeObserver()
+        harness.start(observer)
+        #expect(await harness.waitUntil { harness.waitingForPoll })
+        #expect(harness.observedCount == 0)
+        harness.assertion = true
+        harness.advancePoll()
+        #expect(await harness.waitUntil { harness.waitingForPoll && harness.observedCount == 1 })
+        harness.advancePoll()
+        #expect(await harness.waitUntil { harness.waitingForPoll })
+        #expect(harness.observedCount == 1)
+        // A pause or a wake requires a fresh assertion, whose first sight is reported again.
+        observer.resetObservation()
+        harness.advancePoll()
+        #expect(await harness.waitUntil { harness.waitingForPoll && harness.observedCount == 2 })
         harness.finish(observer)
     }
 
@@ -545,6 +569,281 @@ struct MeetingAutoStopPolicyTests {
                 (tracksSource && origin != .calendarRecordingSwitch ? recent : nil))
     }
 
+    @Test("stopping when the meeting ends applies only to source-backed warnings", arguments: [
+        MeetingRecordingStartOrigin.manual, .detectedPrompt, .calendarAutoRecord,
+        .scheduledMeetingPrompt, .joinAndRecord, .calendarRecordingSwitch
+    ])
+    func stopWhenMeetingEnds(origin: MeetingRecordingStartOrigin) {
+        let expected: MeetingSignalLossResponse = origin == .manual ? .transcriptInactivity : .stopAfterWarning
+        #expect(origin.signalLossResponse.stoppingWhenMeetingEnds(true) == expected)
+        #expect(origin.signalLossResponse.stoppingWhenMeetingEnds(false) == origin.signalLossResponse)
+        #expect(MeetingSignalLossResponse.stopAfterWarning.stoppingWhenMeetingEnds(false) == .warnOnly)
+        #expect(MeetingSignalLossResponse.none.stoppingWhenMeetingEnds(true) == MeetingSignalLossResponse.none)
+    }
+
+    @Test("with upstream's auto-stop on, a source it watches is stopped by it alone")
+    func assertionAutoStopOwnsCoveredSources() {
+        for bundle in ["us.zoom.xos", "com.microsoft.teams2", "com.cisco.webexmeetingsapp", "com.google.Chrome"] {
+            let source = MeetingAutoStopSource(candidate: candidate(id: bundle, url: nil, bundle: bundle))
+            let stopper = MeetingAutoStopPolicy.meetingEndStopper(
+                stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: true, source: source
+            )
+            #expect(stopper == .assertion, "\(bundle)")
+            // The signal-loss warning still shows, but only as upstream's advisory warning.
+            #expect(MeetingRecordingStartOrigin.detectedPrompt.signalLossResponse
+                .stoppingWhenMeetingEnds(stopper == .signalLoss) == .warnOnly)
+        }
+    }
+
+    @Test("with upstream's auto-stop on, a watched source whose assertion was never seen keeps the signal-loss stop")
+    func signalLossStopCoversUnseenAssertions() {
+        for bundle in ["us.zoom.xos", "com.microsoft.teams2", "com.google.Chrome"] {
+            let source = MeetingAutoStopSource(candidate: candidate(id: bundle, url: nil, bundle: bundle))
+            #expect(source.assertionTarget != nil, "\(bundle)")
+            let stopper = MeetingAutoStopPolicy.meetingEndStopper(
+                stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: false, source: source
+            )
+            #expect(stopper == .signalLoss, "\(bundle)")
+            #expect(MeetingRecordingStartOrigin.detectedPrompt.signalLossResponse
+                .stoppingWhenMeetingEnds(stopper == .signalLoss) == .stopAfterWarning)
+        }
+    }
+
+    @Test("with upstream's auto-stop on, a Slack desktop huddle falls back to the signal-loss stop")
+    func signalLossStopCoversUnwatchedSources() {
+        let huddle = MeetingAutoStopSource(candidate: candidate(id: "slack-huddle", url: nil, bundle: "com.tinyspeck.slackmacgap"))
+        #expect(huddle.assertionTarget == nil)
+        let stopper = MeetingAutoStopPolicy.meetingEndStopper(
+            stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: true, source: huddle
+        )
+        #expect(stopper == .signalLoss)
+        #expect(MeetingRecordingStartOrigin.detectedPrompt.signalLossResponse
+            .stoppingWhenMeetingEnds(stopper == .signalLoss) == .stopAfterWarning)
+        #expect(MeetingAutoStopPolicy.meetingEndStopper(
+            stopRecordingWhenMeetingEnds: false, assertionAutoStopEnabled: true, assertionObserved: true, source: huddle
+        ) == MeetingEndStopper.none)
+    }
+
+    @Test("with upstream's auto-stop off, the signal-loss stop covers every tracked source as before")
+    func signalLossStopWithoutAssertionAutoStop() {
+        for bundle in ["us.zoom.xos", "com.google.Chrome", "com.tinyspeck.slackmacgap"] {
+            let source = MeetingAutoStopSource(candidate: candidate(id: bundle, url: nil, bundle: bundle))
+            #expect(MeetingAutoStopPolicy.meetingEndStopper(
+                stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: false, assertionObserved: false, source: source
+            ) == .signalLoss, "\(bundle)")
+            #expect(MeetingAutoStopPolicy.meetingEndStopper(
+                stopRecordingWhenMeetingEnds: false, assertionAutoStopEnabled: false, assertionObserved: false, source: source
+            ) == MeetingEndStopper.none, "\(bundle)")
+        }
+        #expect(MeetingAutoStopPolicy.meetingEndStopper(
+            stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: true, source: nil
+        ) == MeetingEndStopper.none)
+    }
+
+    @Test("a calendar source refined to a watched app hands the stop to upstream's auto-stop")
+    func refinedSourceChangesStopper() throws {
+        let url = try #require(URL(string: "https://zoom.us/j/123456789"))
+        let calendar = try #require(MeetingAutoStopSource(meetingURL: url))
+        #expect(MeetingAutoStopPolicy.meetingEndStopper(
+            stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: true, source: calendar
+        ) == .signalLoss)
+        let refined = calendar.refined(with: candidate(id: "native", url: nil, bundle: "us.zoom.xos"))
+        #expect(MeetingAutoStopPolicy.meetingEndStopper(
+            stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: true, source: refined
+        ) == .assertion)
+    }
+
+    @Test("an unanswered stopping warning stops the recording; other warnings never do", arguments: [
+        (MeetingSignalLossResponse.stopAfterWarning, true),
+        (MeetingSignalLossResponse.warnOnly, false),
+        (MeetingSignalLossResponse.transcriptInactivity, false)
+    ])
+    func timeoutStops(response: MeetingSignalLossResponse, stops: Bool) {
+        var state = MeetingSignalLossPromptState()
+        state.markPromptPresented(response: response)
+        #expect(state.isStopPending == stops)
+        let stopped = state.markTimedOut()
+        #expect(stopped == stops)
+        #expect(!state.isStopPending)
+        // Like an auto-dismissal, a timeout waits for the source to recover before warning again.
+        #expect(!state.canPresentPrompt)
+    }
+
+    @Test("closing the warning keeps recording for the rest of the recording")
+    func dismissalKeepsRecording() {
+        var state = MeetingSignalLossPromptState()
+        state.markPromptPresented(response: .stopAfterWarning)
+        state.markDismissedByUser()
+        #expect(!state.isStopPending)
+        let stopped = state.markTimedOut()
+        #expect(!stopped)
+        state.markSourceRecovered()
+        #expect(!state.canPresentPrompt)
+        state.resetForRecording()
+        #expect(state.canPresentPrompt)
+    }
+
+    @Test("renewed remote speech, a recovered source, or a non-timeout close cancels a pending stop")
+    func pendingStopCancelled() {
+        var state = MeetingSignalLossPromptState()
+        state.markPromptPresented(response: .stopAfterWarning)
+        state.noteTranscriptActivity(now: now, channel: .system)
+        let stoppedAfterSpeech = state.markTimedOut()
+        #expect(!stoppedAfterSpeech)
+
+        state.markSourceRecovered()
+        state.markPromptPresented(response: .stopAfterWarning)
+        state.markSourceRecovered()
+        let stoppedAfterRecovery = state.markTimedOut()
+        #expect(!stoppedAfterRecovery)
+
+        state.markSourceRecovered()
+        state.markPromptPresented(response: .stopAfterWarning)
+        state.markAutoDismissed() // Closed because speech resumed, or the panel could not show.
+        let stoppedAfterClose = state.markTimedOut()
+        #expect(!stoppedAfterClose)
+
+        state.markSourceRecovered()
+        state.markPromptPresented(response: .stopAfterWarning)
+        state.resetForRecording()
+        #expect(!state.isStopPending)
+    }
+
+    @Test("upstream's auto-stop taking a recording over cancels a pending stop and closes the warning, which is not the user's answer")
+    func assertionTakeoverCancelsPendingStop() {
+        var state = MeetingSignalLossPromptState()
+        state.markPromptPresented(response: .stopAfterWarning)
+        let closesForOurStop = state.noteMeetingEndStopper(.signalLoss)
+        #expect(!closesForOurStop)
+        #expect(state.isStopPending)
+
+        let closesForUpstreamStop = state.noteMeetingEndStopper(.assertion)
+        #expect(closesForUpstreamStop)
+        #expect(!state.isStopPending)
+        let stopped = state.markTimedOut()
+        #expect(!stopped)
+        // Not a dismissal: the warning may show again once the source has recovered.
+        state.markSourceRecovered()
+        #expect(state.canPresentPrompt)
+
+        // An advisory warning promises no stop, so it stays.
+        state.markPromptPresented(response: .warnOnly)
+        let closesAdvisory = state.noteMeetingEndStopper(.assertion)
+        #expect(!closesAdvisory)
+    }
+
+    @Test("with the setting on, the user talking in the room after the meeting source is lost still stops")
+    func micSpeechAfterSourceLossStops() {
+        let response = MeetingRecordingStartOrigin.detectedPrompt.signalLossResponse.stoppingWhenMeetingEnds(true)
+        var state = MeetingSignalLossPromptState()
+        state.noteTranscriptActivity(now: now, channel: .system) // The remote side's last words.
+        // The call has hung up: no app but Muesli holds the microphone.
+        state.noteTranscriptActivity(now: now.addingTimeInterval(58), channel: .microphone, otherAppHoldsMicrophone: false)
+        // The source has been gone past its grace period: only remote speech defers the warning.
+        #expect(!state.hasRecentTranscriptActivity(now: now.addingTimeInterval(60), quietPeriod: 45, response: response))
+        state.markPromptPresented(response: response)
+        let closesWarning = state.noteTranscriptActivity(
+            now: now.addingTimeInterval(70), channel: .microphone, otherAppHoldsMicrophone: false
+        )
+        #expect(!closesWarning)
+        let stopped = state.markTimedOut()
+        #expect(stopped)
+    }
+
+    @Test("with the setting on, the user speaking while the call app still holds the microphone keeps recording")
+    func micSpeechDuringTheCallKeepsRecording() {
+        let response = MeetingRecordingStartOrigin.calendarAutoRecord.signalLossResponse.stoppingWhenMeetingEnds(true)
+        var state = MeetingSignalLossPromptState()
+        state.noteTranscriptActivity(now: now, channel: .system) // The remote side's last words.
+        // The user presents at length while the call app (Teams, a browser) still holds the microphone.
+        state.noteTranscriptActivity(now: now.addingTimeInterval(58), channel: .microphone, otherAppHoldsMicrophone: true)
+        #expect(state.hasRecentTranscriptActivity(now: now.addingTimeInterval(60), quietPeriod: 45, response: response))
+        #expect(!state.hasRecentTranscriptActivity(now: now.addingTimeInterval(103), quietPeriod: 45, response: response))
+        state.markPromptPresented(response: response)
+        #expect(state.isStopPending)
+        let closesWarning = state.noteTranscriptActivity(
+            now: now.addingTimeInterval(110), channel: .microphone, otherAppHoldsMicrophone: true
+        )
+        #expect(closesWarning)
+        #expect(!state.isStopPending)
+        let stopped = state.markTimedOut()
+        #expect(!stopped)
+    }
+
+    @Test("with the setting on, remote speech continuing after the source is lost keeps recording")
+    func remoteSpeechKeepsRecording() {
+        let response = MeetingRecordingStartOrigin.joinAndRecord.signalLossResponse.stoppingWhenMeetingEnds(true)
+        var state = MeetingSignalLossPromptState()
+        state.noteTranscriptActivity(now: now.addingTimeInterval(50), channel: .system)
+        #expect(state.hasRecentTranscriptActivity(now: now.addingTimeInterval(60), quietPeriod: 45, response: response))
+        state.noteTranscriptActivity(now: now.addingTimeInterval(90), channel: .system)
+        #expect(state.hasRecentTranscriptActivity(now: now.addingTimeInterval(134), quietPeriod: 45, response: response))
+        #expect(!state.hasRecentTranscriptActivity(now: now.addingTimeInterval(135), quietPeriod: 45, response: response))
+        state.markPromptPresented(response: response)
+        let closesWarning = state.noteTranscriptActivity(now: now.addingTimeInterval(140), channel: .system)
+        #expect(closesWarning)
+        #expect(!state.isStopPending)
+        let stopped = state.markTimedOut()
+        #expect(!stopped)
+    }
+
+    @Test("with the setting on, a stop cancelled by remote speech warns again once the remote side is quiet")
+    func cancelledStopWarnsAgain() {
+        let response = MeetingSignalLossResponse.stopAfterWarning
+        var state = MeetingSignalLossPromptState()
+        state.markPromptPresented(response: response)
+        state.noteTranscriptActivity(now: now.addingTimeInterval(10), channel: .system)
+        #expect(state.canPresentPrompt)
+        #expect(state.hasRecentTranscriptActivity(now: now.addingTimeInterval(54.9), quietPeriod: 45, response: response))
+        #expect(!state.hasRecentTranscriptActivity(now: now.addingTimeInterval(55), quietPeriod: 45, response: response))
+        state.markPromptPresented(response: response)
+        state.noteTranscriptActivity(now: now.addingTimeInterval(60), channel: .microphone)
+        let stopped = state.markTimedOut()
+        #expect(stopped)
+    }
+
+    @Test("with the setting on, closing the warning keeps recording whatever either side says afterwards")
+    func dismissalOutlastsSpeech() {
+        let response = MeetingSignalLossResponse.stopAfterWarning
+        var state = MeetingSignalLossPromptState()
+        state.markPromptPresented(response: response)
+        state.markDismissedByUser()
+        state.noteTranscriptActivity(now: now.addingTimeInterval(10), channel: .system)
+        state.noteTranscriptActivity(now: now.addingTimeInterval(20), channel: .microphone)
+        #expect(!state.hasRecentTranscriptActivity(now: now.addingTimeInterval(120), quietPeriod: 45, response: response))
+        #expect(!state.canPresentPrompt)
+        #expect(!state.isStopPending)
+        let stopped = state.markTimedOut()
+        #expect(!stopped)
+    }
+
+    @Test("with the setting off, speech on either side defers and closes the warning, which never stops", arguments: [
+        MeetingTranscriptChannel.microphone, .system
+    ])
+    func settingOffKeepsUpstreamWarning(channel: MeetingTranscriptChannel) {
+        let response = MeetingRecordingStartOrigin.calendarAutoRecord.signalLossResponse.stoppingWhenMeetingEnds(false)
+        #expect(response == .warnOnly)
+        var state = MeetingSignalLossPromptState()
+        state.noteTranscriptActivity(now: now.addingTimeInterval(58), channel: channel)
+        #expect(state.hasRecentTranscriptActivity(now: now.addingTimeInterval(60), quietPeriod: 45, response: response))
+        #expect(!state.hasRecentTranscriptActivity(now: now.addingTimeInterval(103), quietPeriod: 45, response: response))
+        state.markPromptPresented(response: response)
+        #expect(!state.isStopPending)
+        let closesWarning = state.noteTranscriptActivity(now: now.addingTimeInterval(110), channel: channel)
+        #expect(closesWarning)
+        // As upstream: no further warning until the source recovers, and a timeout never stops.
+        #expect(!state.canPresentPrompt)
+        let stopped = state.markTimedOut()
+        #expect(!stopped)
+    }
+
+    @Test("live speaker labels map to transcript channels; unknown labels count as remote")
+    func liveSpeakerChannels() {
+        #expect(MeetingTranscriptChannel(liveSpeaker: "You") == .microphone)
+        #expect(MeetingTranscriptChannel(liveSpeaker: "Others") == .system)
+        #expect(MeetingTranscriptChannel(liveSpeaker: "Speaker 2") == .system)
+    }
+
     @Test("manual reminder waits a full quiet period, including an initially empty transcript")
     func manualReminderDeadline() {
         var state = MeetingSignalLossPromptState()
@@ -651,5 +950,166 @@ struct MeetingAutoStopPolicyTests {
         #expect(!shouldStop9)
         let shouldStop10 = tracker.observe(candidate: nil, now: now.addingTimeInterval(31), gracePeriod: 20)
         #expect(shouldStop10)
+    }
+
+    /// Opening a Teams link in the browser leaves Teams' launcher page in a tab while the Teams app runs
+    /// the call. The recording of that calendar event must still see the call, so hanging up loses it.
+    @Test("a Teams link recording sees the Teams app on the microphone past the launcher page left in the browser")
+    func teamsLauncherPageDoesNotHideTheCall() throws {
+        let link = try #require(URL(string: "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d"))
+        let launcher = try #require(MeetingURLNormalizer.normalize(
+            "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Ameeting_abc&type=meetup-join"
+        ))
+        let tab = BrowserMeetingContext(bundleID: "com.microsoft.edgemac", appName: "Edge", url: launcher.url,
+                                        normalizedID: launcher.id, platform: .teams, isFocused: false)
+        let event = CalendarEventContext(id: "event", title: "Synthetic", meetingURL: link)
+        let resolver = MeetingCandidateResolver()
+        resolver.selfBundleID = "com.muesli.app"
+        func resolved(teamsOnMicrophone: Bool, at offset: TimeInterval) -> MeetingCandidate? {
+            resolver.resolve(MeetingSignalSnapshot(
+                micActive: teamsOnMicrophone, cameraActive: false, calendarEvent: event, runningApps: [],
+                browserMeetings: [tab],
+                audioInputProcesses: teamsOnMicrophone ? [AudioProcessActivity(
+                    pid: 42, bundleID: "com.microsoft.teams2", appName: "Teams", isRunningInput: true, isRunningOutput: false
+                )] : [],
+                foregroundBundleID: nil, now: now.addingTimeInterval(offset)
+            ))
+        }
+        var tracker = MeetingAutoStopTracker()
+        tracker.arm(source: MeetingAutoStopSource(meetingURL: link))
+
+        let inCall = tracker.observe(candidate: resolved(teamsOnMicrophone: true, at: 0), now: now, gracePeriod: 20)
+        #expect(!inCall)
+        #expect(tracker.source?.sourceBundleID == "com.microsoft.teams2")
+        #expect(tracker.lastSeenAt == now)
+        let justHungUp = tracker.observe(candidate: resolved(teamsOnMicrophone: false, at: 3), now: now.addingTimeInterval(3), gracePeriod: 20)
+        #expect(!justHungUp)
+        let lost = tracker.observe(candidate: resolved(teamsOnMicrophone: false, at: 21), now: now.addingTimeInterval(21), gracePeriod: 20)
+        #expect(lost)
+    }
+
+    /// A calendar event's Teams link opens `teams.microsoft.com/meet/<id>` in Edge, which hands the call to
+    /// the Teams app; the tab moves on to the launcher page or closes. The recording starts bound to the tab,
+    /// and the call is the Teams app's from then on: it runs, however quiet, until the app lets go of the mic.
+    @Test("a recording bound to the browser tab that handed its Teams call to the Teams app follows the app")
+    func browserTabHandsTheCallToTheTeamsApp() throws {
+        let link = try #require(URL(string: "https://teams.microsoft.com/meet/2468013579?p=synthetic"))
+        let meetRoom = try #require(MeetingURLNormalizer.normalize(link.absoluteString))
+        let launcher = try #require(MeetingURLNormalizer.normalize(
+            "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fmeet%2F2468013579&type=meet"
+        ))
+        func tab(_ page: NormalizedMeetingURL) -> BrowserMeetingContext {
+            BrowserMeetingContext(bundleID: "com.microsoft.edgemac", appName: "Edge", url: page.url,
+                                  normalizedID: page.id, platform: .teams, isFocused: false)
+        }
+        let event = CalendarEventContext(id: "event", title: "Synthetic", meetingURL: link)
+        let resolver = MeetingCandidateResolver()
+        resolver.selfBundleID = "com.muesli.app"
+        func resolved(tabs: [BrowserMeetingContext], onMicrophone app: String?, at offset: TimeInterval) -> MeetingCandidate? {
+            resolver.resolve(MeetingSignalSnapshot(
+                micActive: app != nil, cameraActive: app != nil, calendarEvent: event, runningApps: [],
+                browserMeetings: tabs,
+                audioInputProcesses: app.map { [AudioProcessActivity(
+                    pid: 42, bundleID: $0, appName: "Call", isRunningInput: true, isRunningOutput: false
+                )] } ?? [],
+                foregroundBundleID: nil, now: now.addingTimeInterval(offset)
+            ))
+        }
+        func stopper(_ source: MeetingAutoStopSource?) -> MeetingEndStopper {
+            MeetingAutoStopPolicy.meetingEndStopper(
+                stopRecordingWhenMeetingEnds: true, assertionAutoStopEnabled: true, assertionObserved: true, source: source
+            )
+        }
+
+        // Calendar auto-record starts while the tab still shows the event's room: bound to Edge.
+        var tracker = MeetingAutoStopTracker()
+        tracker.arm(source: MeetingAutoStopSource(meetingURL: link))
+        tracker.observeBeforeRecordingStarted(candidate: resolved(tabs: [tab(meetRoom)], onMicrophone: "com.microsoft.teams2", at: 0))
+        tracker.markRecordingStarted(now: now)
+        #expect(tracker.source?.sourceBundleID == "com.microsoft.edgemac")
+        let boundToTab = try #require(tracker.source)
+
+        // (a) The tab is on the launcher page, then gone; the Teams app holds the mic and the camera.
+        let handedOff = tracker.observe(candidate: resolved(tabs: [tab(launcher)], onMicrophone: "com.microsoft.teams2", at: 5),
+                                        now: now.addingTimeInterval(5), gracePeriod: 20)
+        #expect(!handedOff)
+        #expect(tracker.source?.sourceBundleID == "com.microsoft.teams2")
+        #expect(tracker.source?.assertionTarget == .teams)
+        #expect(stopper(tracker.source) == .assertion)
+        for offset: TimeInterval in [24, 60, 120, 600] {
+            let lost = tracker.observe(candidate: resolved(tabs: [], onMicrophone: "com.microsoft.teams2", at: offset),
+                                       now: now.addingTimeInterval(offset), gracePeriod: 20)
+            #expect(!lost, "\(offset)")
+        }
+        #expect(tracker.source?.assertionTarget == .teams)
+
+        // (b) The Teams app lets go of the mic: the call is lost after the grace period, as before.
+        let justHungUp = tracker.observe(candidate: resolved(tabs: [], onMicrophone: nil, at: 603),
+                                         now: now.addingTimeInterval(603), gracePeriod: 20)
+        #expect(!justHungUp)
+        let hungUp = tracker.observe(candidate: resolved(tabs: [], onMicrophone: nil, at: 621),
+                                     now: now.addingTimeInterval(621), gracePeriod: 20)
+        #expect(hungUp)
+
+        // (c) Another provider's app on the mic is not this Teams room's call.
+        let zoomApp = try #require(resolved(tabs: [], onMicrophone: "us.zoom.xos", at: 700))
+        #expect(zoomApp.sourceBundleID == "us.zoom.xos" && zoomApp.url == nil)
+        #expect(!MeetingAutoStopPolicy.matches(candidate: zoomApp, source: boundToTab))
+
+        // (d) A Teams app candidate in another room never extends the recording.
+        let otherRoom = candidate(id: "teams-other", url: "teams.microsoft.com/meet/1357924680",
+                                  bundle: "com.microsoft.teams2", suppressionID: "new")
+        #expect(!MeetingAutoStopPolicy.matches(candidate: otherRoom, source: boundToTab))
+    }
+
+    /// Join & Record and the calendar recording switches ("Stop, Join, Record", "Stop & Transcribe") open the
+    /// event's link and must see that exact room: until a tab shows it, the provider's app on the mic may still be
+    /// the previous call. Once it has, the app taking the call over from the tab is this meeting.
+    @Test("a Join & Record of a Teams link follows the Teams app only once its tab has shown the exact room")
+    func exactRoomJoinFollowsTheTeamsApp() throws {
+        let link = try #require(URL(string: "https://teams.microsoft.com/meet/2468013579?p=synthetic"))
+        let room = try #require(MeetingURLNormalizer.normalize(link.absoluteString))
+        let event = CalendarEventContext(id: "event", title: "Synthetic", meetingURL: link)
+        let resolver = MeetingCandidateResolver()
+        resolver.selfBundleID = "com.muesli.app"
+        func resolved(roomTabOpen: Bool, at offset: TimeInterval) -> MeetingCandidate? {
+            resolver.resolve(MeetingSignalSnapshot(
+                micActive: true, cameraActive: true, calendarEvent: event, runningApps: [],
+                browserMeetings: roomTabOpen ? [BrowserMeetingContext(
+                    bundleID: "com.microsoft.edgemac", appName: "Edge", url: room.url,
+                    normalizedID: room.id, platform: .teams, isFocused: false
+                )] : [],
+                audioInputProcesses: [AudioProcessActivity(
+                    pid: 42, bundleID: "com.microsoft.teams2", appName: "Teams", isRunningInput: true, isRunningOutput: false
+                )],
+                foregroundBundleID: nil, now: now.addingTimeInterval(offset)
+            ))
+        }
+        let source = try #require(MeetingAutoStopSource(meetingURL: link, requiresExactRoomMatch: true))
+        var tracker = MeetingAutoStopTracker()
+        tracker.arm(source: source)
+
+        // (a) The previous Teams call still holds the mic and no tab shows the new room: nothing binds.
+        tracker.observeBeforeRecordingStarted(candidate: resolved(roomTabOpen: false, at: 0))
+        tracker.markRecordingStarted(now: now)
+        let unseen = tracker.observe(candidate: resolved(roomTabOpen: false, at: 5), now: now.addingTimeInterval(5), gracePeriod: 20)
+        #expect(!unseen)
+        #expect(tracker.source == source)
+        #expect(tracker.lastSeenAt == nil)
+
+        // (b) The tab shows the exact room: bound to Edge.
+        let inTab = tracker.observe(candidate: resolved(roomTabOpen: true, at: 10), now: now.addingTimeInterval(10), gracePeriod: 20)
+        #expect(!inTab)
+        #expect(tracker.source?.sourceBundleID == "com.microsoft.edgemac")
+
+        // (c) The tab is gone; the Teams app holds the mic with no room URL. It is this meeting's call.
+        for offset: TimeInterval in [15, 34, 130] {
+            let lost = tracker.observe(candidate: resolved(roomTabOpen: false, at: offset),
+                                       now: now.addingTimeInterval(offset), gracePeriod: 20)
+            #expect(!lost, "\(offset)")
+        }
+        #expect(tracker.source?.sourceBundleID == "com.microsoft.teams2")
+        #expect(tracker.source?.assertionTarget == .teams)
+        #expect(tracker.source?.requiresExactRoomMatch == true)
     }
 }
