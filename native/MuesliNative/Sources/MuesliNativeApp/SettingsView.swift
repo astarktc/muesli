@@ -2508,6 +2508,10 @@ struct SettingsView: View {
                 }
             }
 
+            settingsSection("Send to Another Mac") {
+                MeetingTransferSettingsContent(center: MeetingTransferCenter.shared)
+            }
+
             settingsSection("Meeting Notifications") {
                 settingsCompactRow("Scheduled meetings", description: "For calendar events with a join link.") {
                     settingsControl("meeting_reminders")
