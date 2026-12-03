@@ -45,13 +45,20 @@ public struct MeetingTransferManifest: Codable, Equatable, Sendable {
         public var visualContext: String?
     }
 
+    /// One source snapshot of a person in the meeting, as `meeting_participants` holds it. The
+    /// sender's People identities, merges and Contacts identifiers stay on the sender.
     public struct Participant: Codable, Equatable, Sendable {
+        /// The snapshot's own identity, one per source: as is for a calendar attendee, else an
+        /// opaque id of the sender's source identifier, the same in every bundle.
         public var identifier: String
         public var displayName: String
         public var emailAddress: String?
         public var insertionOrder: Int
         public var source: String
         public var isSuppressed: Bool
+        /// Snapshots with the same value are one person on the sender: an opaque id of the
+        /// sender's person, the same for every meeting sent, never the person id itself.
+        public var person: String
     }
 
     public struct Recording: Codable, Equatable, Sendable {
@@ -120,7 +127,9 @@ public enum MeetingTransferError: Error, LocalizedError, Equatable {
 
 public enum MeetingTransfer {
     /// Bump whenever the manifest's shape or meaning changes.
-    public static let formatVersion = 1
+    /// 3: a participant's `person` is an opaque id of the sender's person, and every identifier
+    /// but a calendar attendee's is an opaque id of its own source snapshot.
+    public static let formatVersion = 3
     public static let manifestFileName = "meeting.json"
 
     static func encoder() -> JSONEncoder {
@@ -185,7 +194,7 @@ public enum MeetingTransfer {
             sentAt: now,
             meeting: snapshot.meeting,
             folderPath: snapshot.folderPath,
-            participants: snapshot.participants.map(portableParticipant),
+            participants: portableParticipants(snapshot.participants),
             recording: recording
         )
         try encoder().encode(manifest).write(to: directory.appendingPathComponent(manifestFileName), options: .atomic)
@@ -213,14 +222,35 @@ public enum MeetingTransfer {
         }
     }
 
-    /// Contacts identifiers are local to the sending Mac and never leave it; such a person is
-    /// carried as a name (and email) snapshot under an opaque identifier.
-    static func portableParticipant(_ participant: MeetingTransferManifest.Participant) -> MeetingTransferManifest.Participant {
-        guard participant.identifier.hasPrefix("contact:") else { return participant }
-        var copy = participant
-        let digest = SHA256.hash(data: Data(participant.identifier.utf8))
-        copy.identifier = "sent:" + digest.prefix(12).map { String(format: "%02x", $0) }.joined()
-        return copy
+    /// The participants as they leave this Mac. A calendar attendee's identifier (`email:`,
+    /// `calendar:`) means the same person on any Mac and travels as is. Every other identifier is
+    /// local to this Mac (a Contacts identifier, a People identity picked for the meeting, a typed
+    /// name) and travels as an opaque id of that snapshot, so each source keeps its own row on
+    /// the receiver and a re-send updates the same rows. `person` is an opaque id of this Mac's
+    /// person, the same for every meeting sent, so the receiver groups the snapshots into one
+    /// person of its own, here and across meetings. Person ids and Contacts identifiers never
+    /// leave this Mac.
+    static func portableParticipants(
+        _ snapshots: [(participant: MeetingTransferManifest.Participant, personID: String?)]
+    ) -> [MeetingTransferManifest.Participant] {
+        snapshots.map { participant, personID in
+            var copy = participant
+            // A snapshot without a person (none after upstream's backfill) is a person of its own.
+            copy.person = opaqueIdentifier(for: personID ?? participant.identifier)
+            if !isPortableIdentifier(participant.identifier) {
+                copy.identifier = opaqueIdentifier(for: "source|" + participant.identifier)
+            }
+            return copy
+        }
+    }
+
+    static func isPortableIdentifier(_ identifier: String) -> Bool {
+        identifier.hasPrefix("email:") || identifier.hasPrefix("calendar:")
+    }
+
+    static func opaqueIdentifier(for localValue: String) -> String {
+        let digest = SHA256.hash(data: Data(localValue.utf8))
+        return "sent:" + digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
     static func fileSize(_ url: URL) throws -> Int64 {
