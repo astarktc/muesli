@@ -209,6 +209,7 @@ case "${shard}" in
       BrowserMeetingActivityCollectorTests
       BufferedMeetingPartialEngineTests
       MeetingTransferTests
+      MeetingTransferPresentationTests
       BufferedMicrophoneCaptureTests
       MeetingMicrophoneDeliveryTests
       StreamingMicRecorderBufferTests
