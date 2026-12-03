@@ -230,7 +230,7 @@ upstream table or column is changed, and the table has no foreign key.
 | `origin_instance_id`, `origin_meeting_id` | Primary key: the sending install and its meeting id. |
 | `origin_name` | The sender's name at the latest send, shown as “Sent from” and in the list badge. |
 | `local_meeting_id` | The `meetings.id` it was imported as (indexed). |
-| `sender_folder_id` | The folder the sender's folder path resolved to at the latest send. A replace refiles the meeting only while it still sits there, so a move made on the receiver is kept. |
+| `sender_folder_id` | The folder a send last placed the meeting in. A replace refiles the meeting only while it still sits there; once it was moved on the receiver, a replace keeps the move and leaves this value unchanged, so the move keeps winning even after the sender's folder matches it and moves on. |
 | `recording_path` | The recording file this install wrote for it, deleted when a replace brings a new one. |
 | `received_at`, `updated_at` | Unix seconds of the first and the latest import. |
 
