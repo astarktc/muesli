@@ -203,29 +203,48 @@ preserves this acknowledgement. It is local-only and does not enter SQLite,
 CloudKit, telemetry, transcripts or exports. Complete terms ship as resources;
 see [MedASR setup](docs/medasr.md).
 
-### Send to another Mac outside SQLite
+### Send to another Mac
 
-Send to (Settings → Meetings) keeps its state in `meeting-transfer/` beside the
-active `muesli.db`, shared by the app and its CLI; every read-modify-write holds
-an exclusive `flock` on `meeting-transfer/.lock`.
+Send to (Settings → Meetings) keeps its settings and the sender's record in
+`meeting-transfer/` beside the active `muesli.db`, shared by the app and its
+CLI; every read-modify-write holds an exclusive `flock` on
+`meeting-transfer/.lock`.
 
 - `settings.json`: this install's stable `instanceID` (created on first use), an
   optional display name (absent means the computer name) and the remote Macs
   (id, name, ssh destination, the remote's instance id once tested).
-- `sent.json`, on the sender: which remote holds which local meeting id, and when
-  each remote was last reconciled. It drives the list badge and the replace
-  question without a live check, and is corrected from each remote's inventory
-  at launch and about daily.
-- `received.json`, on the receiver: `(originInstanceID, originMeetingID)` →
-  local meeting id, the sender's name for “Sent from”, the folder it was filed in
-  on arrival and the recording file it wrote.
+- `sent.json`, on the sender: which remote holds which local meeting id, each
+  entry numbered in recording order, and when each remote was last reconciled.
+  It drives the list badge and the replace question without a live check, and
+  is corrected from each remote's inventory at launch and about daily; a
+  reconcile touches only entries recorded before its inventory was requested.
+
+The receiver's map from origin meetings to local ones is in `muesli.db`, in
+`muesli_transfer_origins`, a table of Send to's own. It is not part of
+`migrateIfNeeded`: the receive creates it with `CREATE TABLE IF NOT EXISTS`
+inside its own transaction, and readers treat a missing table as empty. No
+upstream table or column is changed, and the table has no foreign key.
+
+| Column | Meaning |
+| --- | --- |
+| `origin_instance_id`, `origin_meeting_id` | Primary key: the sending install and its meeting id. |
+| `origin_name` | The sender's name at the latest send, shown as “Sent from” and in the list badge. |
+| `local_meeting_id` | The `meetings.id` it was imported as (indexed). |
+| `sender_folder_id` | The folder the sender's folder path resolved to at the latest send. A replace refiles the meeting only while it still sits there, so a move made on the receiver is kept. |
+| `recording_path` | The recording file this install wrote for it, deleted when a replace brings a new one. |
+| `received_at`, `updated_at` | Unix seconds of the first and the latest import. |
 
 A received meeting is an ordinary `meetings` row inserted (or, on an explicit
-replace, updated in place) through `DictationStore` in one transaction with its
-folder path and `meeting_participants`, marked `sync_dirty` like a local edit.
-Its recording is copied into `meeting-recordings/`. Manually chosen Contacts
-identifiers are replaced by opaque ids before a meeting leaves the sender. No
-column or table is added, and nothing here enters CloudKit, telemetry or exports.
+replace, updated in place) through `DictationStore` in one `BEGIN IMMEDIATE`
+transaction with its folder path, `meeting_participants` and its
+`muesli_transfer_origins` row, marked `sync_dirty` like a local edit. A row
+that maps to a deleted meeting no longer counts; a new send of that meeting
+imports it again and overwrites the row. A replace is refused while the
+receiver's copy is `recording` or `processing`, and a bundle without a
+recording keeps the receiver's. The recording is copied into
+`meeting-recordings/`. Manually chosen Contacts identifiers are replaced by
+opaque ids before a meeting leaves the sender. Nothing here enters CloudKit,
+telemetry or exports.
 
 ## Storage rules at a glance
 

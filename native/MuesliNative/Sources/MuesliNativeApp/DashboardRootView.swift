@@ -55,18 +55,25 @@ struct DashboardContentLayout<SidebarContent: View, DetailContent: View>: View {
 struct DashboardRootView: View {
     let appState: AppState
     let controller: MuesliController
+    /// Send to's center. The dashboard is the one owner of its picker, replace question and
+    /// progress banner, so they work wherever a meeting is open (Meetings, Timeline, Search).
+    private let injectedTransferCenter: MeetingTransferCenter?
     @State private var featureTourTargetFrames: [FeatureTourTarget: CGRect] = [:]
     @State private var sidebarPresentation: DashboardSidebarPresentation
 
     init(
         appState: AppState,
         controller: MuesliController,
-        sidebarPresentation: DashboardSidebarPresentation = DashboardSidebarPresentation()
+        sidebarPresentation: DashboardSidebarPresentation = DashboardSidebarPresentation(),
+        transferCenter: MeetingTransferCenter? = nil
     ) {
         self.appState = appState
         self.controller = controller
+        injectedTransferCenter = transferCenter
         _sidebarPresentation = State(initialValue: sidebarPresentation)
     }
+
+    private var transferCenter: MeetingTransferCenter { injectedTransferCenter ?? .shared }
 
     var sidebarView: SidebarView {
         SidebarView(
@@ -94,6 +101,13 @@ struct DashboardRootView: View {
             } detail: {
                 VStack(spacing: 0) {
                     detailContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Send to's progress, on every page a send can start from.
+                    if !transferCenter.jobs.isEmpty {
+                        MeetingTransferActivityBanner(center: transferCenter)
+                            .frame(maxWidth: 620)
+                            .padding(.horizontal, MuesliTheme.pageInset)
+                            .padding(.vertical, MuesliTheme.spacing12)
+                    }
                 }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         // One structural location across all three destinations preserves the
@@ -104,6 +118,8 @@ struct DashboardRootView: View {
                                 .id(appState.privateMode)
                         }
                     }
+                    .modifier(MeetingTransferPrompts(center: transferCenter))
+                    .environment(transferCenter)
             }
         }
         .tint(MuesliTheme.accent)

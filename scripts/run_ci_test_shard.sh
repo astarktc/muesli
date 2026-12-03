@@ -190,6 +190,7 @@ case "${shard}" in
     filters=(
       BufferedMeetingPartialEngineTests
       MeetingTransferTests
+      MeetingTransferPresentationTests
       BufferedMicrophoneCaptureTests
       MeetingMicrophoneDeliveryTests
       StreamingMicRecorderBufferTests

@@ -250,7 +250,9 @@ struct MeetingsView: View {
     @State private var transferSelection: Set<Int64> = []
     @State private var transferSelectionAnchor: Int64?
 
-    private var transferCenter: MeetingTransferCenter { .shared }
+    @Environment(MeetingTransferCenter.self) private var environmentTransferCenter: MeetingTransferCenter?
+
+    private var transferCenter: MeetingTransferCenter { environmentTransferCenter ?? .shared }
 
     private var scopedMeetings: [MeetingRecord] {
         appState.meetingRows
@@ -301,15 +303,6 @@ struct MeetingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MuesliTheme.backgroundBase)
-        .safeAreaInset(edge: .bottom) {
-            if !transferCenter.jobs.isEmpty {
-                MeetingTransferActivityBanner(center: transferCenter)
-                    .frame(maxWidth: 620)
-                    .padding(.horizontal, MuesliTheme.pageInset)
-                    .padding(.bottom, MuesliTheme.spacing16)
-            }
-        }
-        .modifier(MeetingTransferPrompts(center: transferCenter))
         .onChange(of: appState.selectedFolderID) { _, _ in transferSelection = [] }
         .sheet(isPresented: $isGranolaImportPresented) {
             GranolaImportView(controller: controller)
@@ -387,7 +380,7 @@ struct MeetingsView: View {
                                 onDelete: controller.canDeleteMeeting(meeting) ? {
                                     controller.deleteMeeting(id: meeting.id)
                                 } : nil,
-                                accessoryBadge: AnyView(MeetingTransferSentIndicator(center: transferCenter, meetingID: meeting.id))
+                                accessoryBadge: AnyView(MeetingTransferListBadges(center: transferCenter, meetingID: meeting.id))
                             )
                             .modifier(MeetingTransferRowSelection(
                                 center: transferCenter,

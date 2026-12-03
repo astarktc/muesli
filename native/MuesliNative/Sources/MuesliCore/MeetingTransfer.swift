@@ -17,7 +17,8 @@ public struct MeetingTransferIdentity: Codable, Equatable, Sendable {
 
 /// `meeting.json` inside a transfer bundle. The bundle is a directory holding this manifest and,
 /// when the meeting has a saved recording, that file. The receiver accepts only the exact
-/// format version and app version it was built with.
+/// transfer format it was built with; the app version is informational, so sending keeps
+/// working while two Macs run different builds of the same format.
 public struct MeetingTransferManifest: Codable, Equatable, Sendable {
     public struct Meeting: Codable, Equatable, Sendable {
         public var originMeetingID: Int64
@@ -76,10 +77,13 @@ public struct MeetingTransferManifest: Codable, Equatable, Sendable {
 public enum MeetingTransferError: Error, LocalizedError, Equatable {
     case meetingNotFound(Int64)
     case meetingNotSendable(String)
+    /// The meeting has a saved recording, but its file is gone from this Mac.
+    case recordingMissing(fileName: String)
     case incompatibleFormat(receiver: Int, sender: Int)
-    case incompatibleAppVersion(receiver: String, sender: String)
     case invalidBundle(String)
     case recordingMismatch
+    /// The receiving Mac is recording, resuming or transcribing the meeting a replace targets.
+    case meetingBusy(title: String, receiverName: String)
 
     public var errorDescription: String? {
         switch self {
@@ -87,14 +91,16 @@ public enum MeetingTransferError: Error, LocalizedError, Equatable {
             return "The meeting no longer exists."
         case .meetingNotSendable(let status):
             return "A meeting can be sent once it has finished (it is \(status))."
+        case .recordingMissing(let fileName):
+            return "The meeting's recording (\(fileName)) is missing from this Mac, so it can't be sent with its audio. Restore the file to send it."
         case .incompatibleFormat(let receiver, let sender):
-            return "The sending Mac uses transfer format \(sender) and the receiving Mac reads format \(receiver). Install the same muesli version on both Macs."
-        case .incompatibleAppVersion(let receiver, let sender):
-            return "The sending Mac runs muesli \(sender) and the receiving Mac runs muesli \(receiver). Install the same version on both Macs."
+            return "The sending Mac uses transfer format \(sender) and the receiving Mac reads format \(receiver). Update muesli so both Macs use the same transfer format."
         case .invalidBundle(let detail):
             return "The meeting could not be read: \(detail)"
         case .recordingMismatch:
             return "The recording did not arrive intact. Send the meeting again."
+        case .meetingBusy(let title, let receiverName):
+            return "“\(title)” is busy on \(receiverName): it is recording or being transcribed there. Try again later."
         }
     }
 
@@ -103,9 +109,11 @@ public enum MeetingTransferError: Error, LocalizedError, Equatable {
         switch self {
         case .meetingNotFound: return "meeting_not_found"
         case .meetingNotSendable: return "meeting_not_sendable"
-        case .incompatibleFormat, .incompatibleAppVersion: return "incompatible_version"
+        case .recordingMissing: return "recording_missing"
+        case .incompatibleFormat: return "incompatible_format"
         case .invalidBundle: return "invalid_bundle"
         case .recordingMismatch: return "recording_mismatch"
+        case .meetingBusy: return "meeting_busy"
         }
     }
 }
@@ -150,8 +158,13 @@ public enum MeetingTransfer {
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
         var recording: MeetingTransferManifest.Recording?
-        if let path = snapshot.savedRecordingPath, !path.isEmpty, fileManager.fileExists(atPath: path) {
+        if let path = snapshot.savedRecordingPath, !path.isEmpty {
+            // A meeting that has a recording is sent with it or not at all: an audio-less copy
+            // would look complete on the other Mac.
             let source = URL(fileURLWithPath: path)
+            guard fileManager.fileExists(atPath: path) else {
+                throw MeetingTransferError.recordingMissing(fileName: source.lastPathComponent)
+            }
             let ext = source.pathExtension.isEmpty ? "audio" : source.pathExtension.lowercased()
             let fileName = "recording.\(ext)"
             let destination = directory.appendingPathComponent(fileName)
@@ -243,17 +256,24 @@ public struct MeetingTransferReceipt: Codable, Equatable, Sendable {
     }
 }
 
-/// Imports bundles into this install. One receive at a time per install: the received ledger's
-/// lock is held from the duplicate check to the ledger update, across processes.
+/// Imports bundles into this install. The duplicate check, the meeting, its people and the
+/// origin mapping are one SQLite transaction (`BEGIN IMMEDIATE`), so concurrent receives are
+/// serialized by the database and a crash leaves either all of a meeting or none of it.
 public struct MeetingTransferReceiver {
     public let store: DictationStore
     public let supportDirectory: URL
-    public let appVersion: String
+    /// This Mac's name, as the sender is told when a meeting is busy here.
+    public let name: String
 
-    public init(store: DictationStore, supportDirectory: URL, appVersion: String) {
+    /// Test seams: run inside the transaction after every write and just before COMMIT, and
+    /// after the commit, to stand in for a crash or a failure at that point.
+    var beforeCommit: (() throws -> Void)?
+    var afterCommit: (() throws -> Void)?
+
+    public init(store: DictationStore, supportDirectory: URL, name: String) {
         self.store = store
         self.supportDirectory = supportDirectory
-        self.appVersion = appVersion
+        self.name = name
     }
 
     private var recordingsDirectory: URL {
@@ -262,64 +282,44 @@ public struct MeetingTransferReceiver {
 
     public func receive(bundleAt directory: URL, replaceExisting: Bool, now: Date = Date()) throws -> MeetingTransferReceipt {
         let manifest = try MeetingTransfer.readManifest(in: directory)
-        guard manifest.appVersion == appVersion else {
-            throw MeetingTransferError.incompatibleAppVersion(receiver: appVersion, sender: manifest.appVersion)
-        }
         let bundledRecording = try verifiedRecording(manifest.recording, in: directory)
+        let placedRecording = try bundledRecording.map { try placeRecording($0, original: manifest.recording!.originalFileName) }
 
-        let ledger = MeetingTransferReceivedLedger(supportDirectory: supportDirectory)
-        return try ledger.withLockedEntries { entries in
-            let index = entries.firstIndex {
-                $0.originInstanceID == manifest.origin.instanceID && $0.originMeetingID == manifest.meeting.originMeetingID
-            }
-            var existing: MeetingTransferReceivedLedger.Entry?
-            if let index, try store.meetingTransferTargetExists(id: entries[index].localMeetingID) {
-                existing = entries[index]
-            }
-            if let existing, !replaceExisting {
-                return MeetingTransferReceipt(status: .alreadyReceived, meetingID: existing.localMeetingID)
-            }
-
-            let recordingPath = try bundledRecording.map { try placeRecording($0, original: manifest.recording!.originalFileName) }
-            let result: (meetingID: Int64, folderID: Int64?)
-            do {
-                result = try store.applyTransferredMeeting(
-                    manifest,
-                    savedRecordingPath: recordingPath?.path,
-                    replacing: existing.map { .init(meetingID: $0.localMeetingID, placedFolderID: $0.placedFolderID) }
-                )
-            } catch {
-                if let recordingPath { try? FileManager.default.removeItem(at: recordingPath) }
-                throw error
-            }
-
-            let entry = MeetingTransferReceivedLedger.Entry(
-                originInstanceID: manifest.origin.instanceID,
-                originMeetingID: manifest.meeting.originMeetingID,
-                originName: manifest.origin.name,
-                localMeetingID: result.meetingID,
-                placedFolderID: result.folderID,
-                recordingPath: recordingPath?.path,
-                receivedAt: existing?.receivedAt ?? now,
-                updatedAt: now
+        let outcome: DictationStore.MeetingTransferReceiveOutcome
+        do {
+            outcome = try store.receiveTransferredMeeting(
+                manifest,
+                savedRecordingPath: placedRecording?.path,
+                replaceExisting: replaceExisting,
+                receiverName: name,
+                now: now,
+                beforeCommit: beforeCommit
             )
-            if let index { entries[index] = entry } else { entries.append(entry) }
+        } catch {
+            if let placedRecording { try? FileManager.default.removeItem(at: placedRecording) }
+            throw error
+        }
 
-            if let oldPath = existing?.recordingPath, oldPath != recordingPath?.path, isOwnRecording(oldPath) {
-                try? FileManager.default.removeItem(atPath: oldPath)
+        switch outcome {
+        case .alreadyReceived(let meetingID):
+            if let placedRecording { try? FileManager.default.removeItem(at: placedRecording) }
+            try afterCommit?()
+            return MeetingTransferReceipt(status: .alreadyReceived, meetingID: meetingID)
+        case .created(let meetingID):
+            try afterCommit?()
+            return MeetingTransferReceipt(status: .created, meetingID: meetingID)
+        case .updated(let meetingID, let replacedRecordingPath):
+            if let replacedRecordingPath, isOwnRecording(replacedRecordingPath) {
+                try? FileManager.default.removeItem(atPath: replacedRecordingPath)
             }
-            return MeetingTransferReceipt(status: existing == nil ? .created : .updated, meetingID: result.meetingID)
+            try afterCommit?()
+            return MeetingTransferReceipt(status: .updated, meetingID: meetingID)
         }
     }
 
     /// Origin meeting ids from `originInstanceID` that are still present (not deleted) here.
     public func inventory(originInstanceID: String) throws -> [Int64] {
-        let entries = try MeetingTransferReceivedLedger(supportDirectory: supportDirectory).entries()
-        return try entries
-            .filter { $0.originInstanceID == originInstanceID }
-            .filter { try store.meetingTransferTargetExists(id: $0.localMeetingID) }
-            .map(\.originMeetingID)
-            .sorted()
+        try store.meetingTransferInventory(originInstanceID: originInstanceID)
     }
 
     private func verifiedRecording(_ recording: MeetingTransferManifest.Recording?, in directory: URL) throws -> URL? {
@@ -364,8 +364,8 @@ public struct MeetingTransferReceiver {
 }
 
 extension MeetingTransfer {
-    /// The version a bundle carries and a receiver compares: the app's marketing version, plus
-    /// its build number when that differs.
+    /// The app version a bundle and `transfer hello` carry, for display: the app's marketing
+    /// version, plus its build number when that differs.
     public static func appVersion(ofBundleAt bundleURL: URL) -> String? {
         guard let info = NSDictionary(contentsOf: bundleURL.appendingPathComponent("Contents/Info.plist")) else { return nil }
         return appVersion(info: info as? [String: Any] ?? [:])
