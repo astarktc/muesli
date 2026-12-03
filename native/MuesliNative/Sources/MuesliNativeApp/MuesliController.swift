@@ -1558,6 +1558,11 @@ public final class MuesliController: NSObject {
                 self.syncAppState()
             }
         }
+        MeetingTransferCenter.shared.start(store: dictationStore) { [weak self] in
+            guard let self else { return }
+            self.historyWindowController?.reload()
+            self.syncAppState()
+        }
         installICloudPersistentSyncObservers()
         cleanupSwapRecoveryTask = recoverInterruptedCleanupModelSwaps()
         dictationSwapRecoveryTask = recoverInterruptedDictationModelSwaps()
