@@ -201,6 +201,18 @@ struct MeetingTransferTests {
 
         _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "third"), replaceExisting: true)
         #expect(try fixture.receiver.store.meeting(id: first.meetingID)?.folderID == archive)
+
+        // The sender files it into a folder of the same name, then moves on: the move made
+        // on this Mac still wins.
+        let senderArchive = try fixture.sender.store.createFolder(name: "Archive")
+        try fixture.sender.store.moveMeeting(id: senderID, toFolder: senderArchive)
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "fourth"), replaceExisting: true)
+        #expect(try fixture.receiver.store.meeting(id: first.meetingID)?.folderID == archive)
+
+        let followUp = try fixture.sender.store.createFolder(name: "Follow-up")
+        try fixture.sender.store.moveMeeting(id: senderID, toFolder: followUp)
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "fifth"), replaceExisting: true)
+        #expect(try fixture.receiver.store.meeting(id: first.meetingID)?.folderID == archive)
     }
 
     @Test("an unmoved meeting follows the sender's folder on a replace")

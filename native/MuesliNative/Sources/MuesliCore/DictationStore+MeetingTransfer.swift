@@ -194,9 +194,15 @@ extension DictationStore {
             let senderFolderID = try Self.transferResolveFolderPath(manifest.folderPath, db: db)
             let meetingID: Int64
             var recordingPath = savedRecordingPath
+            // The folder a send last placed the meeting in. A send that keeps a move made on this
+            // Mac places nothing, so the baseline stays and the move keeps winning, even after the
+            // sender's folder happens to match it and later moves on.
+            var placedFolderID = senderFolderID
             if let existing, let existingMeeting {
                 // Keep a move made on this Mac; otherwise follow the sender's folder.
-                let folderID = existingMeeting.folderID == existing.senderFolderID ? senderFolderID : existingMeeting.folderID
+                let followsSender = existingMeeting.folderID == existing.senderFolderID
+                let folderID = followsSender ? senderFolderID : existingMeeting.folderID
+                if !followsSender { placedFolderID = existing.senderFolderID }
                 // A bundle without a recording never erases the one here.
                 if recordingPath == nil { recordingPath = existingMeeting.recordingPath }
                 try Self.transferUpdateMeeting(
@@ -221,7 +227,7 @@ extension DictationStore {
                 originMeetingID: manifest.meeting.originMeetingID,
                 originName: manifest.origin.name,
                 localMeetingID: meetingID,
-                senderFolderID: senderFolderID,
+                senderFolderID: placedFolderID,
                 recordingPath: ownRecording,
                 receivedAt: existing?.receivedAt ?? now,
                 updatedAt: now
