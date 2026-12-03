@@ -15,6 +15,8 @@ struct MeetingListItemView: View {
     let onMove: (Int64?) -> Void
     let onCreateFolderAndMove: ((String) -> Void)?
     let onDelete: (() -> Void)?
+    /// Extra metadata badge, such as which other Macs hold the meeting.
+    let accessoryBadge: AnyView?
     @State private var isHovering = false
     /// Delete is revealed by hover or keyboard focus, never left invisible but focused.
     @FocusState private var isDeleteFocused: Bool
@@ -33,7 +35,8 @@ struct MeetingListItemView: View {
         onSelect: @escaping () -> Void,
         onMove: @escaping (Int64?) -> Void,
         onCreateFolderAndMove: ((String) -> Void)?,
-        onDelete: (() -> Void)?
+        onDelete: (() -> Void)?,
+        accessoryBadge: AnyView? = nil
     ) {
         self.record = record
         self.isSelected = isSelected
@@ -47,6 +50,7 @@ struct MeetingListItemView: View {
         self.onMove = onMove
         self.onCreateFolderAndMove = onCreateFolderAndMove
         self.onDelete = onDelete
+        self.accessoryBadge = accessoryBadge
     }
 
     private var currentFolderName: String? {
@@ -101,6 +105,10 @@ struct MeetingListItemView: View {
 
                 if let sourceIndicator = sourceIndicator {
                     sourceIndicator
+                }
+
+                if let accessoryBadge {
+                    accessoryBadge
                 }
 
                 // Current folder badge
