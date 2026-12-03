@@ -28,7 +28,9 @@ extension DictationStore {
     struct MeetingTransferSnapshot {
         var meeting: MeetingTransferManifest.Meeting
         var folderPath: [String]
-        var participants: [MeetingTransferManifest.Participant]
+        /// Each snapshot with this Mac's person id, which `MeetingTransfer.portableParticipants`
+        /// keeps out of the bundle.
+        var participants: [(participant: MeetingTransferManifest.Participant, personID: String?)]
         var savedRecordingPath: String?
     }
 
@@ -219,7 +221,7 @@ extension DictationStore {
                     manifest.meeting, folderID: senderFolderID, savedRecordingPath: recordingPath, now: now, db: db
                 )
             }
-            try Self.transferInsertParticipants(manifest.participants, meetingID: meetingID, db: db)
+            try transferWriteParticipants(manifest.participants, meetingID: meetingID, db: db)
 
             let ownRecording = savedRecordingPath ?? existing?.recordingPath
             try Self.transferUpsertOrigin(MeetingTransferOrigin(
@@ -261,26 +263,33 @@ extension DictationStore {
         return names
     }
 
-    private static func transferParticipants(meetingID: Int64, db: OpaquePointer?) throws -> [MeetingTransferManifest.Participant] {
+    /// The meeting's participant snapshots. `person` numbers the sender's people in order of
+    /// appearance, so the receiver can keep two snapshots of one person together without
+    /// learning the sender's person ids.
+    private static func transferParticipants(
+        meetingID: Int64, db: OpaquePointer?
+    ) throws -> [(participant: MeetingTransferManifest.Participant, personID: String?)] {
         let statement = try transferPrepare("""
-            SELECT participant_identifier, display_name, email_address, insertion_order, source, is_suppressed
+            SELECT participant_identifier, display_name, email_address, insertion_order, source, is_suppressed, person_id
             FROM meeting_participants WHERE meeting_id = ?
             ORDER BY insertion_order, participant_identifier
             """, db: db)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, meetingID)
-        var participants: [MeetingTransferManifest.Participant] = []
+        var participants: [(participant: MeetingTransferManifest.Participant, personID: String?)] = []
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_ROW:
-                participants.append(.init(
+                participants.append((MeetingTransferManifest.Participant(
                     identifier: transferText(statement, 0) ?? "",
                     displayName: transferText(statement, 1) ?? "",
                     emailAddress: transferText(statement, 2),
                     insertionOrder: Int(sqlite3_column_int64(statement, 3)),
                     source: transferText(statement, 4) ?? "manual",
-                    isSuppressed: sqlite3_column_int(statement, 5) != 0
-                ))
+                    isSuppressed: sqlite3_column_int(statement, 5) != 0,
+                    // Set from the person id by `MeetingTransfer.portableParticipants`.
+                    person: ""
+                ), transferText(statement, 6)))
             case SQLITE_DONE:
                 return participants
             default:
@@ -489,32 +498,91 @@ extension DictationStore {
         guard sqlite3_step(statement) == SQLITE_DONE else { throw transferError(db) }
     }
 
-    private static func transferInsertParticipants(
+    /// Writes the received snapshots through the store's own participant path, as a local write
+    /// does: each snapshot resolves to a person of this Mac (by its identifier, else a new one) and
+    /// its emails join that person's. Snapshots the sender held as one person join the person this
+    /// Mac already knows for one of them, or for the sender's person from an earlier meeting, as
+    /// "use an existing person" does; snapshots this Mac already holds as different people are
+    /// never merged. For a person with a non-calendar snapshot, the sender's opaque person id
+    /// becomes one more identifier of that person, so the next meeting with them finds it. A
+    /// calendar-only person needs none (its `calendar:`/`email:` identifiers travel as they are)
+    /// and gets none, because any other identifier would stop its name following attendee edits.
+    /// People data stays this Mac's own.
+    private func transferWriteParticipants(
         _ participants: [MeetingTransferManifest.Participant],
         meetingID: Int64,
         db: OpaquePointer?
     ) throws {
-        guard !participants.isEmpty else { return }
-        let statement = try transferPrepare("""
-            INSERT OR REPLACE INTO meeting_participants
-            (meeting_id, participant_identifier, display_name, email_address, insertion_order, source, is_suppressed)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, db: db)
-        defer { sqlite3_finalize(statement) }
-        for participant in participants {
+        let snapshots = participants.compactMap { participant -> (MeetingTransferManifest.Participant, String, String)? in
             let identifier = participant.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !identifier.isEmpty, !name.isEmpty else { continue }
-            sqlite3_reset(statement)
-            sqlite3_clear_bindings(statement)
-            sqlite3_bind_int64(statement, 1, meetingID)
-            transferBind(identifier, 2, statement)
-            transferBind(name, 3, statement)
-            transferBind(participant.emailAddress, 4, statement)
-            sqlite3_bind_int64(statement, 5, Int64(participant.insertionOrder))
-            transferBind(participant.source == "calendar" ? "calendar" : "manual", 6, statement)
-            sqlite3_bind_int(statement, 7, participant.isSuppressed ? 1 : 0)
-            guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw transferError(db) }
+            guard !identifier.isEmpty, !name.isEmpty, !participant.person.isEmpty else { return nil }
+            return (participant, identifier, name)
+        }
+        var personIDs: [String: String] = [:]
+        for (participant, identifier, _) in snapshots where personIDs[participant.person] == nil {
+            personIDs[participant.person] = try Self.transferKnownPerson(identifier: identifier, db: db)
+        }
+        for (participant, _, _) in snapshots where personIDs[participant.person] == nil {
+            personIDs[participant.person] = try Self.transferKnownPerson(identifier: participant.person, db: db)
+        }
+        var aliased = Set<String>()
+        let needsAlias = Set(snapshots.compactMap { participant, identifier, _ in
+            identifier.hasPrefix("calendar:") || identifier.hasPrefix("email:") ? nil : participant.person
+        })
+        for (participant, identifier, name) in snapshots {
+            let draft = MeetingParticipantDraft(
+                participantIdentifier: identifier,
+                displayName: name,
+                emailAddress: participant.emailAddress,
+                personID: personIDs[participant.person]
+            )
+            try upsertMeetingParticipants(
+                meetingID: meetingID,
+                participants: [draft],
+                source: participant.source == "calendar" ? .calendar : .manual,
+                db: db
+            )
+            if personIDs[participant.person] == nil {
+                personIDs[participant.person] = try Self.transferParticipantPerson(
+                    meetingID: meetingID, identifier: identifier, db: db
+                )
+            }
+            if participant.isSuppressed {
+                try suppressMeetingParticipant(meetingID: meetingID, participantIdentifier: identifier, db: db)
+            }
+            if needsAlias.contains(participant.person), let person = personIDs[participant.person],
+               aliased.insert(participant.person).inserted {
+                _ = try resolveMeetingPerson(
+                    MeetingParticipantDraft(participantIdentifier: participant.person, displayName: name, personID: person), db: db
+                )
+            }
+        }
+    }
+
+    /// The person this Mac already resolves a source identifier to, if any.
+    private static func transferKnownPerson(identifier: String, db: OpaquePointer?) throws -> String? {
+        let statement = try transferPrepare("SELECT person_id FROM meeting_person_identifiers WHERE identifier = ?", db: db)
+        defer { sqlite3_finalize(statement) }
+        transferBind(identifier, 1, statement)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return transferText(statement, 0)
+        case SQLITE_DONE: return nil
+        default: throw transferError(db)
+        }
+    }
+
+    private static func transferParticipantPerson(meetingID: Int64, identifier: String, db: OpaquePointer?) throws -> String? {
+        let statement = try transferPrepare(
+            "SELECT person_id FROM meeting_participants WHERE meeting_id = ? AND participant_identifier = ?", db: db
+        )
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, meetingID)
+        transferBind(identifier, 2, statement)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return transferText(statement, 0)
+        case SQLITE_DONE: return nil
+        default: throw transferError(db)
         }
     }
 
