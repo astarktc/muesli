@@ -1,11 +1,11 @@
 import Darwin
 import Foundation
 
-/// Send-to-Mac state lives in `<support dir>/meeting-transfer/`, in small JSON files of its own
-/// rather than in muesli.db: settings (this install's id and name, the configured remotes),
-/// the sender's record of what it sent where, and the receiver's map from origin meetings to
-/// local ones. Every read-modify-write holds an exclusive lock on `.lock`, because the
-/// receiver's `muesli-cli` writes while the app may be reading.
+/// Send-to-Mac state outside muesli.db lives in `<support dir>/meeting-transfer/`, in small JSON
+/// files: settings (this install's id and name, the configured remotes) and the sender's record
+/// of what it sent where. Every read-modify-write holds an exclusive lock on `.lock`, because the
+/// CLI and the app may both write. The receiver's map from origin meetings to local ones is in
+/// muesli.db (`muesli_transfer_origins`), committed with the meeting it maps.
 public enum MeetingTransferStorage {
     public static let directoryName = "meeting-transfer"
 
@@ -42,57 +42,6 @@ public enum MeetingTransferStorage {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try MeetingTransfer.encoder().encode(value)
         try data.write(to: directory.appendingPathComponent(file), options: .atomic)
-    }
-}
-
-/// The receiver's map from (origin install, origin meeting id) to the local meeting.
-public struct MeetingTransferReceivedLedger {
-    public struct Entry: Codable, Equatable, Sendable {
-        public var originInstanceID: String
-        public var originMeetingID: Int64
-        public var originName: String
-        public var localMeetingID: Int64
-        /// The folder the meeting was filed in on arrival; a re-send refiles it only while it
-        /// still sits there, so a move made on this Mac is kept.
-        public var placedFolderID: Int64?
-        /// The recording this install wrote for the meeting, replaced on a re-send.
-        public var recordingPath: String?
-        public var receivedAt: Date
-        public var updatedAt: Date
-    }
-
-    private struct File: Codable {
-        var version = 1
-        var entries: [Entry] = []
-    }
-
-    static let fileName = "received.json"
-    public let supportDirectory: URL
-
-    public init(supportDirectory: URL) {
-        self.supportDirectory = supportDirectory
-    }
-
-    public func entries() throws -> [Entry] {
-        try MeetingTransferStorage.withExclusiveLock(in: supportDirectory) {
-            try MeetingTransferStorage.read(File.self, file: Self.fileName, in: supportDirectory)?.entries ?? []
-        }
-    }
-
-    public func origin(ofLocalMeeting meetingID: Int64) throws -> Entry? {
-        try entries().first { $0.localMeetingID == meetingID }
-    }
-
-    func withLockedEntries<T>(_ body: (inout [Entry]) throws -> T) throws -> T {
-        try MeetingTransferStorage.withExclusiveLock(in: supportDirectory) {
-            var file = try MeetingTransferStorage.read(File.self, file: Self.fileName, in: supportDirectory) ?? File()
-            let before = file.entries
-            let result = try body(&file.entries)
-            if file.entries != before {
-                try MeetingTransferStorage.write(file, file: Self.fileName, in: supportDirectory)
-            }
-            return result
-        }
     }
 }
 
@@ -174,12 +123,16 @@ public struct MeetingTransferSentLedger {
         public var remoteID: String
         public var remoteMeetingID: Int64?
         public var sentAt: Date
+        /// When it was recorded, in `Snapshot.sequence` order; a reconcile applies only to
+        /// entries recorded before its inventory was requested.
+        public var sequence: Int
 
-        public init(meetingID: Int64, remoteID: String, remoteMeetingID: Int64?, sentAt: Date) {
+        public init(meetingID: Int64, remoteID: String, remoteMeetingID: Int64?, sentAt: Date, sequence: Int) {
             self.meetingID = meetingID
             self.remoteID = remoteID
             self.remoteMeetingID = remoteMeetingID
             self.sentAt = sentAt
+            self.sequence = sequence
         }
     }
 
@@ -187,6 +140,9 @@ public struct MeetingTransferSentLedger {
         public var version = 1
         public var entries: [Entry] = []
         public var reconciledAt: [String: Date] = [:]
+        /// The sequence of the latest recorded send; pass it to `reconcile` as `asOf` when
+        /// requesting an inventory.
+        public var sequence = 0
 
         public init() {}
 
@@ -211,18 +167,40 @@ public struct MeetingTransferSentLedger {
     @discardableResult
     public func recordSent(meetingID: Int64, remoteID: String, remoteMeetingID: Int64?, at date: Date = Date()) throws -> Snapshot {
         try modify { snapshot in
+            snapshot.sequence += 1
             snapshot.entries.removeAll { $0.meetingID == meetingID && $0.remoteID == remoteID }
-            snapshot.entries.append(Entry(meetingID: meetingID, remoteID: remoteID, remoteMeetingID: remoteMeetingID, sentAt: date))
+            snapshot.entries.append(Entry(
+                meetingID: meetingID, remoteID: remoteID, remoteMeetingID: remoteMeetingID, sentAt: date,
+                sequence: snapshot.sequence
+            ))
         }
     }
 
-    /// Keeps, for `remoteID`, only the meetings the remote still has.
+    /// Keeps, for `remoteID`, only the meetings the remote still has. `asOf` is the snapshot's
+    /// `sequence` when the inventory was requested: a send recorded after that is newer than
+    /// the inventory and is kept.
     @discardableResult
-    public func reconcile(remoteID: String, presentMeetingIDs: Set<Int64>, at date: Date = Date()) throws -> Snapshot {
+    public func reconcile(remoteID: String, presentMeetingIDs: Set<Int64>, asOf sequence: Int, at date: Date = Date()) throws -> Snapshot {
         try modify { snapshot in
-            snapshot.entries.removeAll { $0.remoteID == remoteID && !presentMeetingIDs.contains($0.meetingID) }
+            snapshot.entries.removeAll {
+                $0.remoteID == remoteID && $0.sequence <= sequence && !presentMeetingIDs.contains($0.meetingID)
+            }
             snapshot.reconciledAt[remoteID] = date
         }
+    }
+
+    /// Asks a remote for its inventory and reconciles with it. Only the sends recorded before the
+    /// request are checked against the reply, so one that completes while the request is in
+    /// flight keeps its receipt.
+    @discardableResult
+    public func reconcile(
+        remoteID: String,
+        fetchingInventory fetch: () async throws -> Set<Int64>,
+        now: () -> Date = Date.init
+    ) async throws -> Snapshot {
+        let asOf = try snapshot().sequence
+        let present = try await fetch()
+        return try reconcile(remoteID: remoteID, presentMeetingIDs: present, asOf: asOf, at: now())
     }
 
     /// Forgets a remote that was removed from settings.

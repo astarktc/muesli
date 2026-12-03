@@ -92,6 +92,8 @@ struct MeetingDetailView: View {
     let onBack: (() -> Void)?
     let backLabel: String
     @Environment(\.usesCompactQuickNotes) private var usesCompactQuickNotes
+    @Environment(MeetingTransferCenter.self) private var environmentTransferCenter: MeetingTransferCenter?
+    private var transferCenter: MeetingTransferCenter { environmentTransferCenter ?? .shared }
     @State private var showRecordingDetails = false
     @State private var hasNotesSelection = false
     private var isInProgress: Bool { meeting?.status == .recording || meeting?.status == .processing }
@@ -420,7 +422,7 @@ struct MeetingDetailView: View {
                             metadataDivider
                             metadataItem(systemImage: "clock", text: formatDuration(meeting.durationSeconds))
                         }
-                        MeetingTransferSourceLabel(center: .shared, meetingID: meeting.id, leadingSeparator: true)
+                        MeetingTransferSourceLabel(center: transferCenter, meetingID: meeting.id, leadingSeparator: true)
                     }
                     .lineLimit(1)
                 }
@@ -573,7 +575,7 @@ struct MeetingDetailView: View {
                 if let label = SyncOriginDisplay.badgeLabel(forMeetingSource: meeting.source) {
                     SyncOriginBadge(label: label, help: SyncOriginDisplay.help(forMeetingSource: meeting.source))
                 }
-                MeetingTransferSourceLabel(center: .shared, meetingID: meeting.id, leadingSeparator: true)
+                MeetingTransferSourceLabel(center: transferCenter, meetingID: meeting.id, leadingSeparator: true)
             }
         }
     }
@@ -1441,7 +1443,7 @@ struct MeetingDetailView: View {
             }
             Divider()
             MeetingTransferMenuItems(
-                center: .shared,
+                center: transferCenter,
                 meetingIDs: [meeting.id],
                 openSettings: controller.openMeetingTransferSettings
             )

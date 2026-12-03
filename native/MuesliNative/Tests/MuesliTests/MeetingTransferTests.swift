@@ -37,24 +37,28 @@ struct MeetingTransferTests {
             root.appendingPathComponent(name, isDirectory: true)
         }
 
-        func receiverService(appVersion: String? = nil) -> MeetingTransferReceiver {
-            MeetingTransferReceiver(
-                store: receiver.store,
-                supportDirectory: receiver.supportDirectory,
-                appVersion: appVersion ?? self.appVersion
-            )
+        func receiverService() -> MeetingTransferReceiver {
+            MeetingTransferReceiver(store: receiver.store, supportDirectory: receiver.supportDirectory, name: "Office Mac")
         }
 
-        func export(_ meetingID: Int64, into name: String = "bundle") throws -> URL {
+        func export(_ meetingID: Int64, into name: String = "bundle", appVersion: String? = nil) throws -> URL {
             let directory = bundleDirectory(name)
             _ = try MeetingTransfer.exportBundle(
                 meetingID: meetingID,
                 from: sender.store,
                 origin: senderIdentity,
-                appVersion: appVersion,
+                appVersion: appVersion ?? self.appVersion,
                 into: directory
             )
             return directory
+        }
+
+        var receiverRecordings: URL {
+            receiver.supportDirectory.appendingPathComponent("meeting-recordings", isDirectory: true)
+        }
+
+        func receiverRecordingFiles() throws -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: receiverRecordings.path)) ?? []).sorted()
         }
     }
 
@@ -148,8 +152,7 @@ struct MeetingTransferTests {
         #expect(URL(fileURLWithPath: recordingPath).deletingLastPathComponent().standardizedFileURL.path == receiverRecordings)
         #expect(try Data(contentsOf: URL(fileURLWithPath: recordingPath)) == Self.recordingBytes)
 
-        let origin = try #require(try MeetingTransferReceivedLedger(supportDirectory: fixture.receiver.supportDirectory)
-            .origin(ofLocalMeeting: receipt.meetingID))
+        let origin = try #require(try fixture.receiver.store.meetingTransferOrigins().first { $0.localMeetingID == receipt.meetingID })
         #expect(origin.originName == "Studio Mac")
     }
 
@@ -183,7 +186,7 @@ struct MeetingTransferTests {
         #expect(!FileManager.default.fileExists(atPath: firstRecording))
     }
 
-    @Test("a replace keeps a folder move made on the receiver")
+    @Test("a folder move made on the receiver survives every later replace")
     func replaceKeepsReceiverFolderMove() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
@@ -194,29 +197,143 @@ struct MeetingTransferTests {
         try fixture.receiver.store.moveMeeting(id: first.meetingID, toFolder: archive)
 
         _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "second"), replaceExisting: true)
+        #expect(try fixture.receiver.store.meeting(id: first.meetingID)?.folderID == archive)
 
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "third"), replaceExisting: true)
         #expect(try fixture.receiver.store.meeting(id: first.meetingID)?.folderID == archive)
     }
 
-    @Test("the receiver refuses a bundle from another app version or transfer format")
-    func refusesOtherVersions() throws {
+    @Test("an unmoved meeting follows the sender's folder on a replace")
+    func replaceFollowsSenderFolder() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let receiver = fixture.receiverService()
+        let first = try receiver.receive(bundleAt: try fixture.export(senderID, into: "first"), replaceExisting: false)
+        let done = try fixture.sender.store.createFolder(name: "Done")
+        try fixture.sender.store.moveMeeting(id: senderID, toFolder: done)
+
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "second"), replaceExisting: true)
+
+        let receiverDone = try #require(try fixture.receiver.store.listFolders().first { $0.name == "Done" && $0.parentID == nil })
+        #expect(try fixture.receiver.store.meeting(id: first.meetingID)?.folderID == receiverDone.id)
+    }
+
+    @Test("a replace is refused while the receiver is recording or transcribing that meeting",
+          arguments: [MeetingStatus.recording, .processing])
+    func replaceRefusedWhileBusy(status: MeetingStatus) throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let receiver = fixture.receiverService()
+        let first = try receiver.receive(bundleAt: try fixture.export(senderID, into: "first"), replaceExisting: false)
+        let recording = try #require(try fixture.receiver.store.meeting(id: first.meetingID)?.savedRecordingPath)
+        let filesBefore = try fixture.receiverRecordingFiles()
+        try fixture.receiver.store.updateMeetingStatus(id: first.meetingID, status: status)
+        try fixture.sender.store.updateMeetingTitle(id: senderID, title: "Quarterly planning (final)")
+
+        let busy = MeetingTransferError.meetingBusy(title: "Quarterly planning", receiverName: "Office Mac")
+        #expect(throws: busy) {
+            try receiver.receive(bundleAt: try fixture.export(senderID, into: "second"), replaceExisting: true)
+        }
+        #expect(busy.errorDescription == "“Quarterly planning” is busy on Office Mac: it is recording or being transcribed there. Try again later.")
+        let untouched = try #require(try fixture.receiver.store.meeting(id: first.meetingID))
+        #expect(untouched.title == "Quarterly planning")
+        #expect(untouched.status == status)
+        #expect(untouched.savedRecordingPath == recording)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: recording)) == Self.recordingBytes)
+        #expect(try fixture.receiverRecordingFiles() == filesBefore)
+    }
+
+    @Test("a meeting whose recording file is missing is not sent without it")
+    func missingRecordingFailsExport() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let recording = try #require(try fixture.sender.store.meeting(id: senderID)?.savedRecordingPath)
+        try FileManager.default.removeItem(atPath: recording)
+
+        #expect(throws: MeetingTransferError.recordingMissing(fileName: "2026-09-21T13-33-20_Quarterly-planning.m4a")) {
+            try fixture.export(senderID)
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.bundleDirectory().appendingPathComponent(MeetingTransfer.manifestFileName).path))
+    }
+
+    @Test("a replace from a bundle without a recording keeps the receiver's recording")
+    func replaceWithoutRecordingKeepsReceiverRecording() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let receiver = fixture.receiverService()
+        let first = try receiver.receive(bundleAt: try fixture.export(senderID, into: "first"), replaceExisting: false)
+        let recording = try #require(try fixture.receiver.store.meeting(id: first.meetingID)?.savedRecordingPath)
+        try fixture.sender.store.updateMeetingSavedRecordingPath(id: senderID, path: nil)
+        try fixture.sender.store.updateMeetingTitle(id: senderID, title: "Quarterly planning (final)")
+
+        let replaced = try receiver.receive(bundleAt: try fixture.export(senderID, into: "second"), replaceExisting: true)
+
+        #expect(replaced.status == .updated)
+        let updated = try #require(try fixture.receiver.store.meeting(id: first.meetingID))
+        #expect(updated.title == "Quarterly planning (final)")
+        #expect(updated.savedRecordingPath == recording)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: recording)) == Self.recordingBytes)
+    }
+
+    struct InjectedFault: Error {}
+
+    @Test("the origin mapping commits with the meeting, so a retry after a failure never duplicates it")
+    func originMappingCommitsWithMeeting() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let senderID = try makeSenderMeeting(fixture)
         let bundle = try fixture.export(senderID)
 
-        #expect(throws: MeetingTransferError.incompatibleAppVersion(receiver: "1.2.4-test.1", sender: "1.2.3-test.1")) {
-            try fixture.receiverService(appVersion: "1.2.4-test.1").receive(bundleAt: bundle, replaceExisting: false)
-        }
+        // Fails after the meeting is written, before the transaction commits.
+        var failing = fixture.receiverService()
+        failing.beforeCommit = { throw InjectedFault() }
+        #expect(throws: InjectedFault.self) { try failing.receive(bundleAt: bundle, replaceExisting: false) }
+        #expect(try fixture.receiver.store.recentMeetings(limit: 10).isEmpty)
+        #expect(try fixture.receiverRecordingFiles().isEmpty)
 
+        // Fails after the commit, as when the reply never reaches the sender.
+        var lostReply = fixture.receiverService()
+        lostReply.afterCommit = { throw InjectedFault() }
+        #expect(throws: InjectedFault.self) { try lostReply.receive(bundleAt: bundle, replaceExisting: false) }
+        let imported = try fixture.receiver.store.recentMeetings(limit: 10)
+        #expect(imported.count == 1)
+        let localID = try #require(imported.first?.id)
+
+        let retry = try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: false)
+
+        #expect(retry == MeetingTransferReceipt(status: .alreadyReceived, meetingID: localID))
+        #expect(try fixture.receiver.store.recentMeetings(limit: 10).count == 1)
+        #expect(try fixture.receiver.store.meetingTransferOrigins().map(\.originName) == ["Studio Mac"])
+        #expect(try fixture.receiverService().inventory(originInstanceID: fixture.senderIdentity.instanceID) == [senderID])
+        #expect(try fixture.receiverRecordingFiles().count == 1)
+    }
+
+    @Test("the receiver accepts another app version and refuses another transfer format")
+    func refusesOtherFormats() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+
+        let newerApp = try fixture.receiverService().receive(
+            bundleAt: try fixture.export(senderID, into: "newer-app", appVersion: "1.2.4-test.1"),
+            replaceExisting: false
+        )
+        #expect(newerApp.status == .created)
+
+        let bundle = try fixture.export(senderID)
         let manifestURL = bundle.appendingPathComponent(MeetingTransfer.manifestFileName)
         var json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
         json["formatVersion"] = MeetingTransfer.formatVersion + 1
         try JSONSerialization.data(withJSONObject: json).write(to: manifestURL)
         #expect(throws: MeetingTransferError.incompatibleFormat(receiver: MeetingTransfer.formatVersion, sender: MeetingTransfer.formatVersion + 1)) {
-            try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: false)
+            try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: true)
         }
-        #expect(try fixture.receiver.store.recentMeetings(limit: 10).isEmpty)
+        #expect(try fixture.receiver.store.meeting(id: newerApp.meetingID)?.title == "Quarterly planning")
+        #expect(try fixture.receiver.store.recentMeetings(limit: 10).count == 1)
     }
 
     @Test("a damaged recording is refused and nothing is imported")
@@ -258,7 +375,7 @@ struct MeetingTransferTests {
     }
 
     @Test("reconciling with one remote drops only the meetings that remote no longer has")
-    func reconcileSentLedger() throws {
+    func reconcileSentLedger() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let ledger = MeetingTransferSentLedger(supportDirectory: fixture.sender.supportDirectory)
@@ -266,11 +383,28 @@ struct MeetingTransferTests {
         try ledger.recordSent(meetingID: 2, remoteID: "office", remoteMeetingID: 12)
         try ledger.recordSent(meetingID: 2, remoteID: "home", remoteMeetingID: 7)
 
-        let snapshot = try ledger.reconcile(remoteID: "office", presentMeetingIDs: [1])
+        let snapshot = try await ledger.reconcile(remoteID: "office", fetchingInventory: { [1] })
 
         #expect(snapshot.remotesByMeeting == [1: ["office"], 2: ["home"]])
         #expect(try MeetingTransferSentLedger(supportDirectory: fixture.sender.supportDirectory).snapshot().remotesByMeeting
             == [1: ["office"], 2: ["home"]])
+    }
+
+    @Test("a send that completes while an inventory is on its way keeps its receipt")
+    func reconcileKeepsSendCompletedInFlight() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let ledger = MeetingTransferSentLedger(supportDirectory: fixture.sender.supportDirectory)
+        try ledger.recordSent(meetingID: 1, remoteID: "office", remoteMeetingID: 11)
+        try ledger.recordSent(meetingID: 3, remoteID: "office", remoteMeetingID: 13)
+
+        // The inventory was taken before meeting 2 arrived, and meeting 3 was deleted there.
+        let snapshot = try await ledger.reconcile(remoteID: "office", fetchingInventory: {
+            try ledger.recordSent(meetingID: 2, remoteID: "office", remoteMeetingID: 12)
+            return [1]
+        })
+
+        #expect(snapshot.remotesByMeeting == [1: ["office"], 2: ["office"]])
     }
 
     @Test("this install keeps one id, and its name defaults to the computer name")
@@ -390,10 +524,10 @@ struct MeetingTransferTests {
 
         let refusing = try FakeRemote(
             root: fixture.root.appendingPathComponent("refusing"),
-            cliReply: #"{"ok": false, "command": "x", "error": {"code": "incompatible_version", "message": "Install the same version on both Macs."}, "meta": {}}"#,
+            cliReply: #"{"ok": false, "command": "x", "error": {"code": "incompatible_format", "message": "Update muesli so both Macs use the same transfer format."}, "meta": {}}"#,
             cliStatus: 4
         )
-        await #expect(throws: MeetingTransferRemoteError.remote(code: "incompatible_version", message: "Install the same version on both Macs.")) {
+        await #expect(throws: MeetingTransferRemoteError.remote(code: "incompatible_format", message: "Update muesli so both Macs use the same transfer format.")) {
             try await refusing.client().inventory(originInstanceID: fixture.senderIdentity.instanceID)
         }
 
