@@ -66,7 +66,7 @@ struct MeetingTransferSettingsContent: View {
                 }
             }
 
-            SettingsNote("muesli connects with your own ssh setup (keys, agent and ~/.ssh/config) and never asks for a password. The other Mac needs Remote Login turned on and muesli in Applications, at the same version as this Mac.")
+            SettingsNote("muesli connects with your own ssh setup (keys, agent and ~/.ssh/config) and never asks for a password. The other Mac needs Remote Login turned on and muesli in Applications.")
                 .padding(.top, MuesliTheme.spacing8)
 
             if let error = center.lastError {
@@ -249,7 +249,9 @@ struct MeetingTransferMenuItems: View {
     }
 }
 
-/// The remote picker and the per-remote replace question; attach once around the meetings UI.
+/// The remote picker and the per-remote replace question. `DashboardRootView` attaches it once,
+/// around every page a meeting can be opened from (Meetings, Timeline, Search), and is its only
+/// owner.
 struct MeetingTransferPrompts: ViewModifier {
     let center: MeetingTransferCenter
 
@@ -353,7 +355,7 @@ struct MeetingTransferRemotePicker: View {
 
 // MARK: - Progress
 
-/// Background send progress and results, shown above the meeting list and in a meeting.
+/// Background send progress and results, shown at the bottom of the dashboard on every page.
 struct MeetingTransferActivityBanner: View {
     let center: MeetingTransferCenter
 
@@ -388,7 +390,14 @@ struct MeetingTransferActivityBanner: View {
                 }
                 ForEach(failures) { job in
                     if case let .failed(message) = job.state {
-                        SettingsNote("“\(job.meetingTitle)” → \(job.remoteName): \(message)", tone: .error)
+                        // Line-limited rather than fixed-size: the split view sizes the detail
+                        // column at narrow widths, where unbounded wrapping explodes its height.
+                        Text("“\(job.meetingTitle)” → \(job.remoteName): \(message)")
+                            .font(MuesliTheme.captionMedium())
+                            .foregroundStyle(MuesliTheme.destructiveText)
+                            .lineLimit(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help(message)
                     }
                 }
             }
@@ -438,31 +447,52 @@ struct MeetingTransferActivityBanner: View {
 
 // MARK: - Indicators
 
-/// In the meeting list: which other Macs hold this meeting, from the cached sent record.
-struct MeetingTransferSentIndicator: View {
+/// In the meeting list: which other Macs hold this meeting (from the cached sent record), and
+/// which Mac sent it here, so both ends of a send show it at a glance.
+struct MeetingTransferListBadges: View {
     let center: MeetingTransferCenter
     let meetingID: Int64
 
     var body: some View {
         let names = center.remoteNames(holding: meetingID)
-        if !names.isEmpty {
-            let help = "Sent to \(names.joined(separator: ", "))"
-            HStack(spacing: 4) {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 9, weight: .semibold))
-                Text(names.count == 1 ? names[0] : "\(names.count) Macs")
-                    .font(MuesliTheme.font(size: 10, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(MuesliTheme.textSecondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(MuesliTheme.textSecondary.opacity(0.12))
-            .clipShape(Capsule())
-            .help(help)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(help)
+        if let origin = center.originName(of: meetingID) {
+            MeetingTransferListBadge(
+                systemImage: "arrow.down.circle.fill",
+                text: origin,
+                help: "Sent from \(origin)"
+            )
         }
+        if !names.isEmpty {
+            MeetingTransferListBadge(
+                systemImage: "paperplane.fill",
+                text: names.count == 1 ? names[0] : "\(names.count) Macs",
+                help: "Sent to \(names.joined(separator: ", "))"
+            )
+        }
+    }
+}
+
+private struct MeetingTransferListBadge: View {
+    let systemImage: String
+    let text: String
+    let help: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 9, weight: .semibold))
+            Text(text)
+                .font(MuesliTheme.font(size: 10, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(MuesliTheme.textSecondary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(MuesliTheme.textSecondary.opacity(0.12))
+        .clipShape(Capsule())
+        .help(help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(help)
     }
 }
 

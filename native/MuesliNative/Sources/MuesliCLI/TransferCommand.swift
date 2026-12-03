@@ -24,8 +24,15 @@ enum TransferCLI {
         return version
     }
 
-    /// A transfer error keeps its own code in the envelope, so the sender can tell a version
-    /// mismatch from a damaged bundle.
+    /// This Mac's Send to name, as the sender is told when a meeting is busy here.
+    static func receiverName(supportDirectory: URL) -> String {
+        let computerName = MeetingTransfer.computerName()
+        return (try? MeetingTransferSettingsStore(supportDirectory: supportDirectory).load().identity(computerName: computerName).name)
+            ?? computerName
+    }
+
+    /// A transfer error keeps its own code in the envelope, so the sender can tell a format
+    /// mismatch from a damaged bundle or a busy meeting.
     static func exitIfTransferError(_ error: Error, command: String, dbPath: URL) {
         guard let error = error as? MeetingTransferError else { return }
         emitFailure(command: command, error: ErrorBody(code: error.code, message: error.localizedDescription, fix: nil), dbPath: dbPath)
@@ -68,7 +75,7 @@ struct TransferInventoryCommand: ParsableCommand {
         var warnings: [String] = []
         if context.store.databaseExists {
             (ids, warnings) = try withMigration(context) {
-                try MeetingTransferReceiver(store: context.store, supportDirectory: context.supportDirectory, appVersion: "")
+                try MeetingTransferReceiver(store: context.store, supportDirectory: context.supportDirectory, name: "")
                     .inventory(originInstanceID: origin)
             }
         }
@@ -96,7 +103,7 @@ struct TransferReceiveCommand: ParsableCommand {
         let receiver = MeetingTransferReceiver(
             store: context.store,
             supportDirectory: context.supportDirectory,
-            appVersion: try TransferCLI.appVersion()
+            name: TransferCLI.receiverName(supportDirectory: context.supportDirectory)
         )
         do {
             let (receipt, warnings) = try withMigration(context) {
