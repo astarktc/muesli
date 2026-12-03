@@ -386,6 +386,7 @@ struct MeetingDetailView: View {
                             metadataDivider
                             metadataItem(systemImage: "clock", text: formatDuration(meeting.durationSeconds))
                         }
+                        MeetingTransferSourceLabel(center: .shared, meetingID: meeting.id, leadingSeparator: true)
                     }
                     .lineLimit(1)
                 }
@@ -480,6 +481,7 @@ struct MeetingDetailView: View {
                 if let label = SyncOriginDisplay.badgeLabel(forMeetingSource: meeting.source) {
                     SyncOriginBadge(label: label, help: SyncOriginDisplay.help(forMeetingSource: meeting.source))
                 }
+                MeetingTransferSourceLabel(center: .shared, meetingID: meeting.id, leadingSeparator: true)
             }
         }
     }
@@ -1323,6 +1325,13 @@ struct MeetingDetailView: View {
             } label: {
                 Label("Export Full Meeting", systemImage: "doc.on.doc")
             }
+            Divider()
+            MeetingTransferMenuItems(
+                center: .shared,
+                meetingIDs: [meeting.id],
+                openSettings: controller.openMeetingTransferSettings
+            )
+            .disabled(!MeetingTransferCenter.canSend(meeting))
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "square.and.arrow.up")

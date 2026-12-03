@@ -203,6 +203,30 @@ preserves this acknowledgement. It is local-only and does not enter SQLite,
 CloudKit, telemetry, transcripts or exports. Complete terms ship as resources;
 see [MedASR setup](docs/medasr.md).
 
+### Send to another Mac outside SQLite
+
+Send to (Settings → Meetings) keeps its state in `meeting-transfer/` beside the
+active `muesli.db`, shared by the app and its CLI; every read-modify-write holds
+an exclusive `flock` on `meeting-transfer/.lock`.
+
+- `settings.json`: this install's stable `instanceID` (created on first use), an
+  optional display name (absent means the computer name) and the remote Macs
+  (id, name, ssh destination, the remote's instance id once tested).
+- `sent.json`, on the sender: which remote holds which local meeting id, and when
+  each remote was last reconciled. It drives the list badge and the replace
+  question without a live check, and is corrected from each remote's inventory
+  at launch and about daily.
+- `received.json`, on the receiver: `(originInstanceID, originMeetingID)` →
+  local meeting id, the sender's name for “Sent from”, the folder it was filed in
+  on arrival and the recording file it wrote.
+
+A received meeting is an ordinary `meetings` row inserted (or, on an explicit
+replace, updated in place) through `DictationStore` in one transaction with its
+folder path and `meeting_participants`, marked `sync_dirty` like a local edit.
+Its recording is copied into `meeting-recordings/`. Manually chosen Contacts
+identifiers are replaced by opaque ids before a meeting leaves the sender. No
+column or table is added, and nothing here enters CloudKit, telemetry or exports.
+
 ## Storage rules at a glance
 
 - SQLite foreign keys are enabled, the journal mode is WAL, and connections use

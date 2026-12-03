@@ -189,6 +189,7 @@ case "${shard}" in
   meetings)
     filters=(
       BufferedMeetingPartialEngineTests
+      MeetingTransferTests
       BufferedMicrophoneCaptureTests
       MeetingMicrophoneDeliveryTests
       StreamingMicRecorderBufferTests

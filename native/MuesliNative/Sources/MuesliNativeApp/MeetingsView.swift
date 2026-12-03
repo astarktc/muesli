@@ -247,6 +247,10 @@ struct MeetingsView: View {
     @State private var selectedSort: MeetingBrowserSort = .newestFirst
     // Bumped when the system locale changes so cached start-time labels redraw.
     @State private var localeChangeVersion = 0
+    @State private var transferSelection: Set<Int64> = []
+    @State private var transferSelectionAnchor: Int64?
+
+    private var transferCenter: MeetingTransferCenter { .shared }
 
     private var scopedMeetings: [MeetingRecord] {
         appState.meetingRows
@@ -297,6 +301,16 @@ struct MeetingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MuesliTheme.backgroundBase)
+        .safeAreaInset(edge: .bottom) {
+            if !transferCenter.jobs.isEmpty {
+                MeetingTransferActivityBanner(center: transferCenter)
+                    .frame(maxWidth: 620)
+                    .padding(.horizontal, MuesliTheme.pageInset)
+                    .padding(.bottom, MuesliTheme.spacing16)
+            }
+        }
+        .modifier(MeetingTransferPrompts(center: transferCenter))
+        .onChange(of: appState.selectedFolderID) { _, _ in transferSelection = [] }
         .sheet(isPresented: $isGranolaImportPresented) {
             GranolaImportView(controller: controller)
         }
@@ -345,6 +359,15 @@ struct MeetingsView: View {
                 if presentation.meetings.isEmpty {
                     emptyState
                 } else {
+                    let orderedIDs = presentation.meetings.map(\.id)
+                    if !transferSelection.isEmpty {
+                        MeetingTransferSelectionBar(
+                            center: transferCenter,
+                            orderedIDs: orderedIDs,
+                            selection: $transferSelection,
+                            openSettings: controller.openMeetingTransferSettings
+                        )
+                    }
                     LazyVStack(spacing: 0) {
                         ForEach(presentation.meetings) { meeting in
                             MeetingListItemView(
@@ -363,8 +386,17 @@ struct MeetingsView: View {
                                 },
                                 onDelete: controller.canDeleteMeeting(meeting) ? {
                                     controller.deleteMeeting(id: meeting.id)
-                                } : nil
+                                } : nil,
+                                accessoryBadge: AnyView(MeetingTransferSentIndicator(center: transferCenter, meetingID: meeting.id))
                             )
+                            .modifier(MeetingTransferRowSelection(
+                                center: transferCenter,
+                                meetingID: meeting.id,
+                                orderedIDs: orderedIDs,
+                                selection: $transferSelection,
+                                anchor: $transferSelectionAnchor,
+                                openSettings: controller.openMeetingTransferSettings
+                            ))
                         }
                     }
                 }

@@ -332,7 +332,7 @@ struct MuesliCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "muesli-cli",
         abstract: "Agent-friendly CLI for local muesli meetings, dictations, and screen history.",
-        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, SkillsCommand.self]
+        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, SkillsCommand.self, TransferCommand.self]
     )
 
     static func main() async {
@@ -391,6 +391,9 @@ struct MuesliCLI: AsyncParsableCommand {
             .init(name: "meetings list", usage: "muesli-cli meetings list [--limit <n>] [--folder-id <id>]", summary: "List recent meetings.", examples: ["muesli-cli meetings list --limit 5", "muesli-cli meetings list --folder-id 2"]),
             .init(name: "meetings get", usage: "muesli-cli meetings get <id>", summary: "Return a full meeting record.", examples: ["muesli-cli meetings get 42"]),
             .init(name: "meetings update-notes", usage: "muesli-cli meetings update-notes <id> (--stdin | --file <path>)", summary: "Replace stored meeting notes only.", examples: ["muesli-cli meetings update-notes 42 --file notes.md", "cat notes.md | muesli-cli meetings update-notes 42 --stdin"]),
+            .init(name: "transfer hello", usage: "muesli-cli transfer hello", summary: "Show this install's id, name and version for Send to.", examples: ["muesli-cli transfer hello"]),
+            .init(name: "transfer receive", usage: "muesli-cli transfer receive <bundle-dir> [--replace]", summary: "Import a meeting sent from muesli on another Mac.", examples: ["muesli-cli transfer receive /tmp/muesli-receive.abc123"]),
+            .init(name: "transfer inventory", usage: "muesli-cli transfer inventory --origin <install-id>", summary: "List meetings received from one install that are still here.", examples: ["muesli-cli transfer inventory --origin 5B7E2D1A-0C9F-4E7B-8B1D-2F6A3C4D5E6F"]),
             .init(name: "dictations list", usage: "muesli-cli dictations list [--limit <n>]", summary: "List recent dictations.", examples: ["muesli-cli dictations list --limit 10"]),
             .init(name: "dictations get", usage: "muesli-cli dictations get <id>", summary: "Return a full dictation record.", examples: ["muesli-cli dictations get 7"]),
         ])
