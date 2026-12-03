@@ -2271,7 +2271,7 @@ public final class DictationStore {
         )
     }
 
-    private enum MeetingParticipantSource: String {
+    enum MeetingParticipantSource: String {
         case calendar
         case manual
     }
@@ -2442,7 +2442,7 @@ public final class DictationStore {
             """, db: db)
     }
 
-    private func resolveMeetingPerson(_ participant: MeetingParticipantDraft, source: MeetingParticipantSource? = nil, db: OpaquePointer?) throws -> String {
+    func resolveMeetingPerson(_ participant: MeetingParticipantDraft, source: MeetingParticipantSource? = nil, db: OpaquePointer?) throws -> String {
         let identifier = participant.participantIdentifier
         let existing = try MeetingChatSQL.rows("SELECT person_id FROM meeting_person_identifiers WHERE identifier=?", [.text(identifier)], db: db) { MeetingChatSQL.text($0, 0) }.first
         let requested = participant.personID.flatMap { $0.isEmpty ? nil : $0 }
@@ -2485,7 +2485,7 @@ public final class DictationStore {
         return id
     }
 
-    private func upsertMeetingParticipants(
+    func upsertMeetingParticipants(
         meetingID: Int64,
         participants: [MeetingParticipantDraft],
         source: MeetingParticipantSource,
@@ -2623,7 +2623,7 @@ public final class DictationStore {
         }
     }
 
-    private func suppressMeetingParticipant(
+    func suppressMeetingParticipant(
         meetingID: Int64,
         participantIdentifier: String,
         db: OpaquePointer?

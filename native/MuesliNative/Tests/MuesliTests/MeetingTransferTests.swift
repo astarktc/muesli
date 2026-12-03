@@ -186,6 +186,161 @@ struct MeetingTransferTests {
         #expect(!FileManager.default.fileExists(atPath: firstRecording))
     }
 
+    /// A meeting of the receiver's own with the calendar attendee Dana, the same person as on the sender.
+    func makeReceiverMeetingWithDana(_ fixture: Fixture) throws -> Int64 {
+        let store = fixture.receiver.store
+        let id = try store.insertMeeting(
+            title: "Dana one-on-one", calendarEventID: nil, startTime: Self.start.addingTimeInterval(-86_400),
+            endTime: Self.start.addingTimeInterval(-84_600), rawTranscript: "[09:00:00] You: Hello.",
+            formattedNotes: "", micAudioPath: nil, systemAudioPath: nil
+        )
+        try store.attachCalendarMeetingParticipants(meetingID: id, participants: [
+            MeetingParticipantDraft(participantIdentifier: "email:dana@example.test", displayName: "Dana Example", emailAddress: "dana@example.test"),
+        ])
+        return id
+    }
+
+    @Test("received people join the receiver's People: found by search and linked to its own meetings with them")
+    func receivedPeopleResolveIntoPeople() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let ownMeeting = try makeReceiverMeetingWithDana(fixture)
+        let dana = try #require(try fixture.receiver.store.searchMeetingPeople(query: "Dana").first)
+        let senderID = try makeSenderMeeting(fixture)
+
+        let receipt = try fixture.receiverService().receive(bundleAt: try fixture.export(senderID), replaceExisting: false)
+
+        // Dana is the receiver's existing person, now also in the received meeting.
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "Dana") == [dana])
+        let related = try fixture.receiver.store.relatedMeetings(meetingID: ownMeeting)
+        #expect(related.map(\.meetingID) == [receipt.meetingID])
+        #expect(related.first?.sharedNames == ["Dana Example"])
+        // Robin, a Contact on the sender, is a new person here, found by name.
+        let robin = try fixture.receiver.store.searchMeetingPeople(query: "Robin")
+        #expect(robin.map(\.displayName) == ["Robin Example"])
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "").count == 2)
+    }
+
+    @Test("a replace keeps each received person and duplicates none; a person the sender removed leaves People")
+    func replaceKeepsPeople() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let receiver = fixture.receiverService()
+        let first = try receiver.receive(bundleAt: try fixture.export(senderID, into: "first"), replaceExisting: false)
+        let people = try fixture.receiver.store.searchMeetingPeople(query: "")
+        #expect(people.map(\.displayName) == ["Dana Example", "Robin Example"])
+
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "second"), replaceExisting: true)
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "third"), replaceExisting: true)
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "") == people)
+        #expect(try fixture.receiver.store.listMeetingParticipants(meetingID: first.meetingID).map(\.displayName)
+            == ["Dana Example", "Robin Example"])
+
+        let robin = try #require(try fixture.sender.store.listMeetingParticipants(meetingID: senderID).last)
+        try fixture.sender.store.removeMeetingParticipant(meetingID: senderID, participantIdentifier: robin.participantIdentifier)
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "fourth"), replaceExisting: true)
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "").map(\.displayName) == ["Dana Example"])
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "Dana") == people.filter { $0.displayName == "Dana Example" })
+
+        // A calendar-only person keeps following attendee edits on this Mac, as a local one does.
+        try fixture.sender.store.attachCalendarMeetingParticipants(meetingID: senderID, participants: [
+            MeetingParticipantDraft(participantIdentifier: "email:dana@example.test", displayName: "Dana Updated", emailAddress: "dana@example.test"),
+        ])
+        _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: "fifth"), replaceExisting: true)
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "Dana").map(\.displayName) == ["Dana Updated"])
+    }
+
+    @Test("two sources the sender holds as one person arrive as one person")
+    func senderPersonArrivesAsOnePerson() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let store = fixture.sender.store
+        // On the sender, Robin's Contact also attended by calendar; the user merged the two.
+        try store.attachMeetingParticipant(meetingID: senderID, participant: MeetingParticipantDraft(
+            participantIdentifier: "contact:ABCD-1234:ABPerson", displayName: "Robin Example", emailAddress: "robin@example.test"
+        ))
+        try store.attachCalendarMeetingParticipants(meetingID: senderID, participants: [
+            MeetingParticipantDraft(participantIdentifier: "email:robin@example.test", displayName: "Robin E.", emailAddress: "robin@example.test"),
+        ])
+        let robins = try store.searchMeetingPeople(query: "Robin")
+        #expect(robins.count == 2)
+        let contact = try #require(robins.first { $0.displayName == "Robin Example" }?.personID)
+        let calendar = try #require(robins.first { $0.displayName == "Robin E." }?.personID)
+        try store.mergeMeetingPeople(targetID: contact, sourceID: calendar)
+        #expect(try store.listMeetingParticipants(meetingID: senderID).count == 2)
+
+        let receipt = try fixture.receiverService().receive(bundleAt: try fixture.export(senderID), replaceExisting: false)
+
+        #expect(try fixture.receiver.store.listMeetingParticipants(meetingID: receipt.meetingID).map(\.displayName)
+            == ["Dana Example", "Robin Example"])
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "Robin").count == 1)
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "robin@example.test").map(\.displayName) == ["Robin Example"])
+    }
+
+    @Test("several sources the sender merged into one person each keep their snapshot, and the sender's displayed one shows")
+    func mergedSourcesKeepTheirSnapshots() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let store = fixture.sender.store
+        // Two Contacts cards with one email, added to the meeting and merged into one person on the sender.
+        try store.attachMeetingParticipant(meetingID: senderID, participant: MeetingParticipantDraft(
+            participantIdentifier: "contact:1111-AAAA:ABPerson", displayName: "Robin Primary", emailAddress: "robin.p@example.test"
+        ))
+        try store.attachMeetingParticipant(meetingID: senderID, participant: MeetingParticipantDraft(
+            participantIdentifier: "contact:2222-BBBB:ABPerson", displayName: "Robin Duplicate", emailAddress: "robin.p@example.test"
+        ))
+        let primary = try #require(try store.searchMeetingPeople(query: "Primary").first?.personID)
+        let duplicate = try #require(try store.searchMeetingPeople(query: "Duplicate").first?.personID)
+        try store.mergeMeetingPeople(targetID: primary, sourceID: duplicate)
+        let shown = ["Dana Example", "Robin Example", "Robin Primary"]
+        #expect(try store.listMeetingParticipants(meetingID: senderID).map(\.displayName) == shown)
+
+        let receiver = fixture.receiverService()
+        let first = try receiver.receive(bundleAt: try fixture.export(senderID, into: "first"), replaceExisting: false)
+        for name in ["second", "third", nil] {
+            #expect(try fixture.receiver.store.listMeetingParticipants(meetingID: first.meetingID).map(\.displayName) == shown)
+            let snapshots = try #require(try fixture.receiver.store.meetingTransferSnapshot(id: first.meetingID)).participants
+            #expect(snapshots.map(\.participant.displayName)
+                == ["Dana Example", "Robin Example", "Robin Primary", "Robin Duplicate"])
+            #expect(try fixture.receiver.store.searchMeetingPeople(query: "robin.p@example.test").count == 1)
+            guard let name else { break }
+            _ = try receiver.receive(bundleAt: try fixture.export(senderID, into: name), replaceExisting: true)
+        }
+    }
+
+    @Test("a bundle carries no Contacts identifier and none of the sender's People identities")
+    func bundleCarriesNoSenderIdentities() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let firstID = try makeSenderMeeting(fixture)
+        let store = fixture.sender.store
+        // A second meeting where the user picked the existing person Robin, as People's "Use Robin" does.
+        let secondID = try store.insertMeeting(
+            title: "Follow-up", calendarEventID: nil, startTime: Self.end, endTime: Self.end.addingTimeInterval(600),
+            rawTranscript: "[14:43:20] You: Next steps.", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil
+        )
+        let robin = try #require(try store.searchMeetingPeople(query: "Robin").first)
+        try store.attachMeetingParticipant(meetingID: secondID, participant: robin)
+        let senderPeople = try store.searchMeetingPeople(query: "").compactMap(\.personID)
+        #expect(senderPeople.count == 2)
+
+        let receiver = fixture.receiverService()
+        for (id, name) in [(firstID, "first"), (secondID, "second")] {
+            let bundle = try fixture.export(id, into: name)
+            let manifest = try String(contentsOf: bundle.appendingPathComponent(MeetingTransfer.manifestFileName), encoding: .utf8)
+            #expect(!manifest.contains("contact:"))
+            #expect(!manifest.contains("ABCD-1234"))
+            for personID in senderPeople { #expect(!manifest.contains(personID)) }
+            _ = try receiver.receive(bundleAt: bundle, replaceExisting: false)
+        }
+        // Robin, picked as the same person in both meetings, is one person on the receiver too.
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "Robin").count == 1)
+        #expect(try fixture.receiver.store.searchMeetingPeople(query: "").contains { senderPeople.contains($0.personID ?? "") } == false)
+    }
+
     @Test("a folder move made on the receiver survives every later replace")
     func replaceKeepsReceiverFolderMove() throws {
         let fixture = try Fixture()

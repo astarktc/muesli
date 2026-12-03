@@ -258,9 +258,26 @@ that maps to a deleted meeting no longer counts; a new send of that meeting
 imports it again and overwrites the row. A replace is refused while the
 receiver's copy is `recording` or `processing`, and a bundle without a
 recording keeps the receiver's. The recording is copied into
-`meeting-recordings/`. Manually chosen Contacts identifiers are replaced by
-opaque ids before a meeting leaves the sender. Nothing here enters CloudKit,
-telemetry or exports.
+`meeting-recordings/`. Nothing here enters CloudKit, telemetry or exports.
+
+People travel as the meeting's participant snapshots only: identifier, name,
+email, source, suppression, and an opaque id of the sender's person that groups
+the snapshots the sender holds as one person, the same in every meeting sent
+(transfer format 3). A calendar attendee's `email:` or `calendar:` identifier
+travels as is; every other identifier (Contacts, a People identity picked for
+the meeting, a typed name) is replaced by an opaque id of that snapshot, so
+several sources of one person keep a row each. The sender's person ids, merge
+journal and Contacts identifiers never leave it. The receiver writes the
+snapshots through the store's own participant path (`upsertMeetingParticipants`),
+so each resolves to a person of its own (`meeting_people`) by its identifier as
+a local write does, and its emails join that person's; snapshots grouped on the
+sender join the person the receiver already knows for one of them or for the
+sender's opaque person id, which then becomes one more identifier of that
+person (`meeting_person_identifiers`, through `resolveMeetingPerson`), and
+people the receiver holds apart are never merged. A replace rewrites the
+meeting's snapshots under the same identifiers and resolves to the same people;
+a person the sender removed keeps its identity but has no visible meeting
+there, as after a local removal.
 
 ## Storage rules at a glance
 
