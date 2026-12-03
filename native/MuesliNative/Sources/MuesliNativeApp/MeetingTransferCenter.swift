@@ -158,8 +158,8 @@ final class MeetingTransferCenter {
     }
 
     func reloadReceivedOrigins() {
-        let entries = (try? MeetingTransferReceivedLedger(supportDirectory: supportDirectory).entries()) ?? []
-        receivedOriginNames = Dictionary(entries.map { ($0.localMeetingID, $0.originName) }, uniquingKeysWith: { _, last in last })
+        let origins = (try? store.meetingTransferOrigins()) ?? []
+        receivedOriginNames = Dictionary(origins.map { ($0.localMeetingID, $0.originName) }, uniquingKeysWith: { _, last in last })
     }
 
     // MARK: - Settings
@@ -218,7 +218,6 @@ final class MeetingTransferCenter {
               let destination = try? MeetingTransferSSHDestination(parsing: remote.destination) else { return }
         connectionStates[remoteID] = .testing
         let ownInstanceID = settings.instanceID
-        let ownVersion = appVersion
         Task {
             do {
                 let hello = try await MeetingTransferRemoteClient(destination: destination).hello()
@@ -231,9 +230,10 @@ final class MeetingTransferCenter {
                     settings.remotes[index].remoteInstanceID = hello.instanceID
                     if settings.remotes[index].name.isEmpty { settings.remotes[index].name = hello.name }
                 }
+                // Only the transfer format has to match; different app versions send fine.
                 var warning: String?
-                if hello.appVersion != ownVersion || hello.formatVersion != MeetingTransfer.formatVersion {
-                    warning = "It runs muesli \(hello.appVersion) and this Mac runs \(ownVersion). Sending needs the same version on both Macs."
+                if hello.formatVersion != MeetingTransfer.formatVersion {
+                    warning = "It reads transfer format \(hello.formatVersion) and this Mac sends format \(MeetingTransfer.formatVersion). Update muesli so both Macs use the same transfer format."
                 }
                 connectionStates[remoteID] = .connected(hello, warning: warning)
             } catch {
@@ -406,12 +406,14 @@ final class MeetingTransferCenter {
                   let destination = try? MeetingTransferSSHDestination(parsing: remote.destination) else { continue }
             reconciling.insert(remote.id)
             let remoteID = remote.id
+            let ledger = MeetingTransferSentLedger(supportDirectory: supportDirectory)
             Task {
                 defer { reconciling.remove(remoteID) }
-                guard let inventory = try? await MeetingTransferRemoteClient(destination: destination)
-                    .inventory(originInstanceID: origin) else { return }
-                _ = try? MeetingTransferSentLedger(supportDirectory: supportDirectory)
-                    .reconcile(remoteID: remoteID, presentMeetingIDs: Set(inventory.originMeetingIDs))
+                // An unreachable remote throws here and keeps its cached record.
+                guard (try? await ledger.reconcile(remoteID: remoteID, fetchingInventory: {
+                    Set(try await MeetingTransferRemoteClient(destination: destination)
+                        .inventory(originInstanceID: origin).originMeetingIDs)
+                })) != nil else { return }
                 reloadSentRecord()
             }
         }
