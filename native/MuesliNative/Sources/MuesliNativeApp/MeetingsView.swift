@@ -243,6 +243,8 @@ struct MeetingsView: View {
     let appState: AppState
     let controller: MuesliController
     @State private var isGranolaImportPresented = false
+    /// Select mode for Send to: rows show checkboxes and a click toggles instead of opening.
+    @State private var isSelectingForTransfer = false
     @State private var selectedFilter: MeetingBrowserFilter = .all
     @State private var selectedSort: MeetingBrowserSort = .newestFirst
     @State private var showsPeople = false
@@ -250,6 +252,10 @@ struct MeetingsView: View {
     @FocusState private var newMeetingFocused: Bool
     // Bumped when the system locale changes so cached start-time labels redraw.
     @State private var localeChangeVersion = 0
+    @State private var transferSelection: Set<Int64> = []
+    @State private var transferSelectionAnchor: Int64?
+
+    private var transferCenter: MeetingTransferCenter { .shared }
 
     private var scopedMeetings: [MeetingRecord] {
         appState.meetingRows
@@ -300,6 +306,16 @@ struct MeetingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MuesliTheme.backgroundBase)
+        .safeAreaInset(edge: .bottom) {
+            if !transferCenter.jobs.isEmpty {
+                MeetingTransferActivityBanner(center: transferCenter)
+                    .frame(maxWidth: 620)
+                    .padding(.horizontal, MuesliTheme.pageInset)
+                    .padding(.bottom, MuesliTheme.spacing16)
+            }
+        }
+        .modifier(MeetingTransferPrompts(center: transferCenter))
+        .onChange(of: appState.selectedFolderID) { _, _ in transferSelection = [] }
         .sheet(isPresented: $isGranolaImportPresented) {
             GranolaImportView(controller: controller)
         }
@@ -358,6 +374,19 @@ struct MeetingsView: View {
 
                 browserHeader(meetingCount: presentation.meetings.count)
 
+                let orderedIDs = presentation.meetings.map(\.id)
+                // Outside the empty/non-empty branch, so Done and Escape stay reachable when the
+                // list is empty or a filter empties it while selecting.
+                if isSelectingForTransfer || !transferSelection.isEmpty {
+                    MeetingTransferSelectionBar(
+                        center: transferCenter,
+                        orderedIDs: orderedIDs,
+                        selection: $transferSelection,
+                        isSelecting: isSelectingForTransfer,
+                        onDone: endTransferSelection,
+                        openSettings: controller.openMeetingTransferSettings
+                    )
+                }
                 if presentation.meetings.isEmpty {
                     emptyState
                 } else {
@@ -379,8 +408,19 @@ struct MeetingsView: View {
                                 },
                                 onDelete: controller.canDeleteMeeting(meeting) ? {
                                     controller.deleteMeeting(id: meeting.id)
-                                } : nil
+                                } : nil,
+                                accessoryBadge: AnyView(MeetingTransferSentIndicator(center: transferCenter, meetingID: meeting.id))
                             )
+                            .modifier(MeetingTransferRowSelection(
+                                center: transferCenter,
+                                meetingID: meeting.id,
+                                orderedIDs: orderedIDs,
+                                selection: $transferSelection,
+                                anchor: $transferSelectionAnchor,
+                                isSelecting: isSelectingForTransfer,
+                                title: meeting.title,
+                                openSettings: controller.openMeetingTransferSettings
+                            ))
                         }
                     }
                 }
@@ -400,6 +440,10 @@ struct MeetingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
             localeChangeVersion &+= 1
+        }
+        .onChange(of: appState.selectedFolderID) { _, _ in isSelectingForTransfer = false }
+        .onChange(of: transferCenter.remotes.isEmpty) { _, noRemotes in
+            if noRemotes { endTransferSelection() }
         }
         .onDrop(of: ["public.file-url"], isTargeted: nil) { providers in
             guard let provider = providers.first else { return false }
@@ -869,8 +913,18 @@ struct MeetingsView: View {
             }
             .buttonStyle(.muesli(.secondary))
             .fixedSize()
+
+            // Like the Send menu items: only once another Mac is configured.
+            if !transferCenter.remotes.isEmpty, !isSelectingForTransfer {
+                MeetingTransferSelectButton { isSelectingForTransfer = true }
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func endTransferSelection() {
+        isSelectingForTransfer = false
+        transferSelection = []
     }
 
     @ViewBuilder
