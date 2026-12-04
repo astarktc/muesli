@@ -176,10 +176,12 @@ struct MeetingVoiceprintStoreTests {
                 participantIdentifier: identifier, displayName: name, emailAddress: "ada@example.test"))
             return try #require(store.meetingSpeakerPeople(meetingID: meetingID).first?.personID)
         }
-        func enrol(_ person: String, axis: Int) throws {
+        @discardableResult
+        func enrol(_ person: String, axis: Int) throws -> Int64 {
             let meetingID = try recordMeeting(store, voice: Self.voice(axis))
             _ = try store.addMeetingSpeakerPerson(meetingID: meetingID, .existing(personID: person))
             try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: person, nameLabel: "Ada Lovelace")
+            return meetingID
         }
         let source = try person("contact:one", "Ada Lovelace")
         let target = try person("email:ada@example.test", "Ada L")
@@ -194,8 +196,17 @@ struct MeetingVoiceprintStoreTests {
             try DictationStore.voiceCandidates(meetingID: later, ownVoice: false, db: db).people
         }
         #expect(matched.map(\.exemplars.count) == [20])
-        try enrol(target, axis: 40)
+        let latest = try enrol(target, axis: 40)
         #expect(try store.voiceprintCount(personID: target) == 20)
+        // Re-transcribing a meeting that named them matches them by 20 voices too, its own old
+        // voice included among them, not added as a 21st.
+        let retranscribed = try store.withChatDatabase { db in
+            try DictationStore.retranscriptionCandidates(
+                meetingID: latest, previous: DictationStore.speakerRows(meetingID: latest, db: db), db: db
+            ).people
+        }
+        #expect(retranscribed.map(\.personID) == [target])
+        #expect(retranscribed.map(\.exemplars.count) == [20])
 
         let merge = try #require(store.meetingPeopleMergeHistory().first)
         try store.undoMeetingPeopleMerge(id: merge.id)
