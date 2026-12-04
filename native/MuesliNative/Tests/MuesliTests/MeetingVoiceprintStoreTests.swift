@@ -61,7 +61,9 @@ struct MeetingVoiceprintStoreTests {
     @Test("a resumed meeting numbers its new speakers on from the earlier ones")
     func resumeNumbersOn() throws {
         let store = try makeStore()
-        let meetingID = try makeMeeting(store, transcript: "[09:00:00] Speaker 1: Before.\n[09:00:03] Speaker 2: Also before.")
+        let prior = "[09:00:00] Speaker 1: Before.\n[09:00:03] Speaker 2: Also before."
+        let meetingID = try makeMeeting(store, transcript: prior)
+        try store.updateMeetingStatus(id: meetingID, status: .processing)
         let saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: """
             [10:00:02] Speaker 1: After one.
             [10:00:05] Speaker 2: After two.
@@ -70,7 +72,12 @@ struct MeetingVoiceprintStoreTests {
                 MeetingSpeakerObservation(key: "Speaker 2", centroid: nil, speechSeconds: 3),
             ])
         #expect(saved == "[10:00:02] Speaker 3: After one.\n[10:00:05] Speaker 4: After two.")
-        #expect(try store.meetingSpeakers(meetingID: meetingID).map(\.speakerKey) == ["Speaker 3", "Speaker 4"])
+        // Saved after the earlier sessions' transcript, as a resume does.
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: prior + "\n\n— Resumed —\n\n" + saved)
+        try store.updateMeetingStatus(id: meetingID, status: .completed)
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.speakerKey) == ["Speaker 3", "Speaker 4"])
+        #expect(rows.map(\.lineTimes) == [["10:00:02"], ["10:00:05"]])
     }
 
     @Test("naming stores the speaker's voice as an exemplar; renaming moves it; unnaming removes it")
@@ -194,6 +201,7 @@ struct MeetingVoiceprintStoreTests {
         [10:00:02] Ada Lovelace: Hello from one.
         [10:00:05] Ada Lovelace: Hello from two.
         """)
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: saved)
         let rows = try store.meetingSpeakers(meetingID: meetingID)
         #expect(rows.map(\.assignment) == [.auto, .auto])
         #expect(rows.map(\.personID) == [ada, ada])
