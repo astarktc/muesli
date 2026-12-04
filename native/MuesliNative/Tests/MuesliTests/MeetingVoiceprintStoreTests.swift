@@ -86,7 +86,8 @@ struct MeetingVoiceprintStoreTests {
         try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
         #expect(try store.voiceprintCount(personID: ada) == 1)
 
-        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Ada Lovelace", at: "10:00:02", personID: grace, nameLabel: "Grace Hopper")
+        let line = MeetingSpeakerRewrite.lines(of: "Ada Lovelace", in: try #require(store.meeting(id: meetingID)?.rawTranscript)).first
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Ada Lovelace", at: line, personID: grace, nameLabel: "Grace Hopper")
         #expect(try store.voiceprintCount(personID: ada) == 0)
         #expect(try store.voiceprintCount(personID: grace) == 1)
 

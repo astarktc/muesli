@@ -2934,6 +2934,8 @@ private struct MeetingTranscriptView: View {
     @State private var isMutatingSpeaker = false
     @State private var speakerMutationError: String?
     @State private var speakerNames: MeetingSpeakerNamingModel?
+    /// Voiceprints patch: the transcript line behind each message, for its naming menu.
+    @State private var speakerLines: [Int: MeetingSpeakerRewrite.LineRef]
 
     init(
         meetingID: Int64,
@@ -2952,6 +2954,7 @@ private struct MeetingTranscriptView: View {
         _displayedTranscript = State(initialValue: transcript)
         _messages = State(initialValue: TranscriptChatMessage.messages(from: transcript))
         _speakerNames = State(initialValue: MeetingSpeakerNamingModel(controller: controller))
+        _speakerLines = State(initialValue: MeetingSpeakerRewrite.linesByMessage(in: transcript))
     }
 
     var body: some View {
@@ -3046,7 +3049,7 @@ private struct MeetingTranscriptView: View {
                                 }
                             }
                         )
-                        .modifier(MeetingSpeakerBubbleMenu(message: message, model: speakerNames, isEnabled: speakerNamingEnabled))
+                        .modifier(MeetingSpeakerBubbleMenu(message: message, line: speakerLines[message.id], model: speakerNames, isEnabled: speakerNamingEnabled))
                         .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
                         .id(message.id)
                     }
@@ -3065,6 +3068,9 @@ private struct MeetingTranscriptView: View {
                 from: newTranscript,
                 knownSpeakerLabels: Set(attributions.map(\.displayName))
             )
+        }
+        .onChange(of: displayedTranscript) { _, newTranscript in
+            speakerLines = MeetingSpeakerRewrite.linesByMessage(in: newTranscript)
         }
         .task(id: meetingID) {
             attributions = []

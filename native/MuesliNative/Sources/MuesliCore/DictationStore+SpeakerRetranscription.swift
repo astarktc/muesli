@@ -28,15 +28,13 @@ extension DictationStore {
                 try Self.voiceExecute("DELETE FROM \(Self.meetingSpeakersTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
 
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
-                var recorded: [(MeetingSpeakerObservation, [String])] = []
+                var recorded: [(MeetingSpeakerObservation, [MeetingSpeakerRewrite.LineRef])] = []
                 for observation in observations {
-                    var seen = Set<String>()
-                    let lineTimes = MeetingSpeakerRewrite.timestamps(of: observation.key, in: transcript)
-                        .filter { seen.insert($0).inserted }
-                    guard !lineTimes.isEmpty else { continue }
+                    let lineRefs = MeetingSpeakerRewrite.lines(of: observation.key, in: transcript)
+                    guard !lineRefs.isEmpty else { continue }
                     try Self.insertObservedSpeaker(observation, meetingID: meetingID, channel: Self.mixChannel,
-                                                   lineTimes: lineTimes, now: now, db: db)
-                    recorded.append((observation, lineTimes))
+                                                   lineRefs: lineRefs, now: now, db: db)
+                    recorded.append((observation, lineRefs))
                 }
 
                 let me = try Self.selfPersonID(db: db)
