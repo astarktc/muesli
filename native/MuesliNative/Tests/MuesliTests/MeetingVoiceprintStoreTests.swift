@@ -167,7 +167,7 @@ struct MeetingVoiceprintStoreTests {
         #expect(try store.voiceprintCount(personID: source) == 1)
     }
 
-    @Test("two people merged at the cap keep 20 voices together, and the undo gives each its own 20 back")
+    @Test("two people merged at the cap are matched by 20 voices together, the undo gives each its own 20 back, and Forget names and deletes all 40")
     func mergeKeepsCap() throws {
         let store = try makeStore()
         func person(_ identifier: String, _ name: String) throws -> String {
@@ -212,6 +212,12 @@ struct MeetingVoiceprintStoreTests {
         try store.undoMeetingPeopleMerge(id: merge.id)
         #expect(try store.voiceprintCount(personID: source) == 20)
         #expect(try store.voiceprintCount(personID: target) == 20)
+
+        // Forget Voice on the merged person: the dialog's count is what it deletes.
+        try store.mergeMeetingPeople(targetID: target, sourceID: source)
+        #expect(try store.storedVoiceprintCount(personID: target) == 40)
+        #expect(try store.forgetVoice(personID: target) == 40)
+        #expect(try store.storedVoiceprintCount(personID: target) == 0)
     }
 
     @Test("the purge sweep drops a deleted meeting's speakers, and voices whose person is gone")
