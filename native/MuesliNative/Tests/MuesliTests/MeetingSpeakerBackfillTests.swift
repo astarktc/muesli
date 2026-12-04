@@ -102,28 +102,40 @@ struct MeetingSpeakerAlignerTests {
 
 @Suite("Speaker backfill one-on-one bootstrap")
 struct SpeakerBackfillOneOnOneTests {
+    private func oneOnOne(_ attendees: [String], _ lines: [String: Int]) -> SpeakerBackfillPolicy.OneOnOne? {
+        SpeakerBackfillPolicy.oneOnOne(attendees: attendees, selfPersonID: "me", lineCounts: lines)
+    }
+
     @Test("one invitee besides you and one remote speaker label propose that invitee")
     func proposesTheOtherPerson() {
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["me", "ada"], selfPersonID: "me", labels: ["You", "Speaker 1", "Others"]) == "ada")
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["ada", "ada"], selfPersonID: "me", labels: ["Speaker 1"]) == "ada",
+        let single = SpeakerBackfillPolicy.OneOnOne(personID: "ada", dominantLabel: "Speaker 1", otherLabels: [])
+        #expect(oneOnOne(["me", "ada"], ["You": 9, "Speaker 1": 4, "Others": 2]) == single)
+        #expect(oneOnOne(["ada", "ada"], ["Speaker 1": 1]) == single,
                 "an invite that lists only the other person is still one-on-one")
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["me", "ada"], selfPersonID: "me", labels: ["Speaker 1", "Local speaker 1", "Local speaker 2"]) == "ada",
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 1, "Local speaker 1": 30, "Local speaker 2": 30]) == single,
                 "in-room speakers on the microphone are not remote")
     }
 
-    @Test("more invitees, more remote labels, or no remote label propose nobody")
+    @Test("a remote label with at least 75% of the remote lines is the invitee; the others are possibly the same person")
+    func dominantLabel() {
+        // Shapes from Alex's one-on-ones (QM-443): diarization split off a small second label.
+        #expect(oneOnOne(["me", "ada"], ["You": 40, "Speaker 1": 52, "Speaker 2": 10, "Others": 30])
+                == .init(personID: "ada", dominantLabel: "Speaker 1", otherLabels: ["Speaker 2"]),
+                "52 of 62 remote lines; Others don't count")
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 3, "Speaker 2": 52, "Speaker 3": 1])
+                == .init(personID: "ada", dominantLabel: "Speaker 2", otherLabels: ["Speaker 1", "Speaker 3"]))
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 57, "Speaker 2": 15])?.dominantLabel == "Speaker 1", "57 of 72 is 79%")
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 29, "Speaker 2": 8])?.dominantLabel == "Speaker 1", "29 of 37 is 78%")
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 9, "Speaker 2": 3])?.dominantLabel == "Speaker 1", "exactly 75%")
+    }
+
+    @Test("more invitees, no remote label, or no label at 75% of the remote lines propose nobody")
     func otherwiseNobody() {
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["me", "ada", "grace"], selfPersonID: "me", labels: ["Speaker 1"]) == nil)
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["me", "ada"], selfPersonID: "me", labels: ["Speaker 1", "Speaker 2"]) == nil)
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["me", "ada"], selfPersonID: "me", labels: ["You", "Others"]) == nil)
-        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
-            attendees: ["me"], selfPersonID: "me", labels: ["Speaker 1"]) == nil)
+        #expect(oneOnOne(["me", "ada", "grace"], ["Speaker 1": 5]) == nil)
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 40, "Speaker 2": 30]) == nil)
+        #expect(oneOnOne(["me", "ada"], ["Speaker 1": 74, "Speaker 2": 26]) == nil, "74%")
+        #expect(oneOnOne(["me", "ada"], ["You": 5, "Others": 5]) == nil)
+        #expect(oneOnOne(["me"], ["Speaker 1": 5]) == nil)
     }
 }
 
@@ -432,6 +444,54 @@ struct SpeakerBackfillStoreTests {
         #expect(review.map(\.sample) == [Self.adaSample, Self.youSample], "each plays where the scan heard its voice")
         #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.oneOnOne)
         #expect(try store.voiceprintCount(personID: ada) == 0)
+    }
+
+    /// A one-on-one whose remote voice diarization split: Speaker 1 has 4 of the 5 remote lines.
+    private static let splitOneOnOne = """
+    [10:00:00] You: Morning, Ada.
+    [10:00:04] Speaker 1: Morning.
+    [10:00:08] Speaker 2: Mm.
+    [10:00:10] Speaker 1: Shall we?
+    [10:00:14] Others: (crosstalk)
+    [10:00:16] Speaker 1: First item.
+    [10:00:20] Speaker 1: Second item.
+    """
+
+    @Test("Match again gives meetings scanned earlier the dominant-label one-on-one, the other labels unchecked; decided rows stay")
+    func dominantLabelOneOnOne() throws {
+        let store = try makeStore()
+        let split = try makeMeeting(store, transcript: Self.splitOneOnOne, invite: [Self.me, Self.ada])
+        let named = try makeMeeting(store, transcript: Self.splitOneOnOne, invite: [Self.me, Self.ada])
+        let me = try person(store, split, Self.me.0)
+        let ada = try person(store, split, Self.ada.0)
+        // Scanned by an earlier build, which proposed nothing for two remote labels.
+        try record(store, split, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30, sample: Self.adaSample),
+        ])
+        try record(store, named, observations: [])
+        let grace = try store.addMeetingSpeakerPerson(meetingID: named, .new(displayName: "Grace Hopper"))
+        try store.nameMeetingSpeaker(meetingID: named, label: "Speaker 2", personID: grace, nameLabel: "Grace Hopper")
+        try store.setSelfPerson(me)
+        #expect(try store.speakerBackfillReview().filter { $0.speakerKey != "You" }.isEmpty)
+
+        try store.refreshSpeakerBackfillProposals()
+        let dominant = try #require(try proposal(store, split, "Speaker 1"))
+        #expect(dominant.personID == ada && dominant.kind == .oneOnOne && dominant.isChecked && dominant.hasVoice)
+        let other = try #require(try proposal(store, split, "Speaker 2"))
+        #expect(other.personID == ada && other.kind == .oneOnOnePossiblySame && !other.isChecked && !other.hasVoice)
+        #expect(try proposal(store, named, "Speaker 1")?.isChecked == true)
+        #expect(try store.meetingSpeakers(meetingID: named).first { $0.speakerKey == "Speaker 2" }?.personID == grace,
+                "a speaker Alex named keeps its name")
+        #expect(try proposal(store, named, "Speaker 2") == nil)
+
+        try store.acceptMeetingSpeakerProposal(meetingID: split, speakerKey: "Speaker 1", expecting: ada)
+        try store.refreshSpeakerBackfillProposals()
+        let left = try #require(try proposal(store, split, "Speaker 2"))
+        #expect(left.kind == .oneOnOnePossiblySame && !left.isChecked,
+                "with the dominant label named, the other is still only possibly the same person")
+        try store.acceptMeetingSpeakerProposal(meetingID: split, speakerKey: "Speaker 2", expecting: ada)
+        #expect(try store.meeting(id: split)?.rawTranscript.contains("[10:00:08] Ada Lovelace: Mm.") == true)
+        #expect(try store.voiceprintCount(personID: ada) == 1, "only the voiced speaker enrols")
     }
 
     @Test("accepting names the speaker's lines and enrols the voice; undo for the meeting puts both back")

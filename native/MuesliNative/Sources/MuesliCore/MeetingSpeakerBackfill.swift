@@ -182,15 +182,43 @@ public enum SpeakerBackfillPolicy {
         suggestion: 0.40
     )
 
-    /// Phase 1, the one-on-one bootstrap: the meeting's one calendar person besides you, when
-    /// its transcript has exactly one remote speaker ("Speaker N"; unattributed "Others" lines
-    /// and in-room "Local speaker N" labels aside). No voice match is needed; Alex confirms.
-    /// `attendees` are the meeting's calendar people, merges resolved.
-    public static func oneOnOnePerson(attendees: [String], selfPersonID: String, labels: [String]) -> String? {
+    /// Phase 1's proposal for one meeting: who the other invitee is, and which remote labels
+    /// get them.
+    public struct OneOnOne: Equatable, Sendable {
+        public let personID: String
+        /// The remote label holding at least `dominantShare` of the remote lines: proposed checked.
+        public let dominantLabel: String
+        /// The meeting's other remote labels: proposed unchecked, as possibly the same person
+        /// (diarization split the voice) or a brief other speaker; a scan can't tell which.
+        public let otherLabels: Set<String>
+
+        public init(personID: String, dominantLabel: String, otherLabels: Set<String>) {
+            self.personID = personID
+            self.dominantLabel = dominantLabel
+            self.otherLabels = otherLabels
+        }
+    }
+
+    /// A one-on-one's remote label is taken for the invitee when it holds at least this share of
+    /// the remote lines. Diarization often splits a small second label off the one remote voice;
+    /// a meeting where more people joined than invited spreads its lines wider. Alex's split
+    /// one-on-ones run 78–95% (QM-443).
+    public static let dominantShare: Double = 0.75
+
+    /// Phase 1, the one-on-one bootstrap: the meeting's one calendar person besides you, for its
+    /// remote speaker ("Speaker N"; unattributed "Others" lines and in-room "Local speaker N"
+    /// labels aside) holding at least `dominantShare` of the remote lines, so also when it is
+    /// the only one. No voice match is needed; Alex confirms. `attendees` are the meeting's
+    /// calendar people, merges resolved; `lineCounts` the number of lines of each label.
+    public static func oneOnOne(attendees: [String], selfPersonID: String, lineCounts: [String: Int]) -> OneOnOne? {
         let others = Set(attendees).subtracting([selfPersonID])
-        let remote = Set(labels.filter { MeetingSpeakerLabels.systemSpeakerNumber($0) != nil })
-        guard others.count == 1, remote.count == 1 else { return nil }
-        return others.first
+        let remote = lineCounts.filter { MeetingSpeakerLabels.systemSpeakerNumber($0.key) != nil && $0.value > 0 }
+        let total = remote.values.reduce(0, +)
+        guard others.count == 1, let person = others.first,
+              let dominant = remote.max(by: { $0.value < $1.value }),
+              Double(dominant.value) / Double(total) >= dominantShare
+        else { return nil }
+        return OneOnOne(personID: person, dominantLabel: dominant.key, otherLabels: Set(remote.keys).subtracting([dominant.key]))
     }
 
     /// Phase 2: a speaker of a saved recording against the enrolled voices, at
