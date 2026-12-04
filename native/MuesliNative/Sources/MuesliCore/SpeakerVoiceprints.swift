@@ -143,3 +143,65 @@ public enum VoiceprintExemplars {
         exemplar.id == nil ? .infinity : exemplar.createdAt
     }
 }
+
+/// Matches a meeting speaker's voice against enrolled people. Pure: no storage, no logging.
+/// Cosine similarity, threshold and margin follow upstream PR #782 (MIT); they are starting
+/// values, not yet tuned on real meetings.
+public enum SpeakerVoiceprintMatcher {
+    /// Lowest score that names a speaker automatically when the candidates are the meeting's
+    /// calendar people. FluidAudio's own in-meeting clustering merges far looser (cosine
+    /// distance under 0.84); naming someone across meetings is a stronger claim.
+    public static let autoThreshold: Float = 0.65
+    /// Lowest score that names a speaker automatically when the meeting has no calendar people
+    /// and every enrolled person is a candidate: more candidates, more chances of a wrong name.
+    public static let openFieldAutoThreshold: Float = 0.75
+    /// The best person must lead the runner-up by this much to be named automatically.
+    public static let minimumMargin: Float = 0.10
+    /// Lowest score offered as a suggestion; a suggestion changes nothing until confirmed.
+    public static let suggestionThreshold: Float = 0.50
+
+    public enum Field: Sendable {
+        /// The meeting's calendar people.
+        case attendees
+        /// Everyone enrolled.
+        case everyone
+    }
+
+    public struct Person: Equatable, Sendable {
+        public let personID: String
+        public let exemplars: [[Float]]
+
+        public init(personID: String, exemplars: [[Float]]) {
+            self.personID = personID
+            self.exemplars = exemplars
+        }
+    }
+
+    public enum Decision: Equatable, Sendable {
+        case auto(personID: String, score: Float)
+        case suggestion(personID: String, score: Float)
+    }
+
+    /// A speaker against a person: the best similarity over the person's exemplars, so each
+    /// call condition a person was heard in counts on its own (`VoiceprintExemplars`).
+    public static func score(_ centroid: [Float], exemplars: [[Float]]) -> Float? {
+        exemplars.compactMap { SpeakerVoiceVector.cosineSimilarity(centroid, $0) }.max()
+    }
+
+    /// The decision for one speaker. Each speaker is matched on its own, so a person the
+    /// diarizer split into two clusters can name both.
+    public static func decide(
+        centroid: [Float], people: [Person], field: Field
+    ) -> Decision? {
+        guard SpeakerVoiceVector.isUsable(centroid) else { return nil }
+        let scored = people
+            .compactMap { person in score(centroid, exemplars: person.exemplars).map { (person.personID, $0) } }
+            .sorted { $0.1 > $1.1 }
+        guard let best = scored.first else { return nil }
+        let threshold = field == .attendees ? autoThreshold : openFieldAutoThreshold
+        let lead = best.1 - (scored.dropFirst().first?.1 ?? -1)
+        if best.1 >= threshold, lead >= minimumMargin { return .auto(personID: best.0, score: best.1) }
+        if best.1 >= suggestionThreshold { return .suggestion(personID: best.0, score: best.1) }
+        return nil
+    }
+}

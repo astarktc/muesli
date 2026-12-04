@@ -366,6 +366,7 @@ case "${shard}" in
       MeetingSpeakerNamingTests
       MeetingVoiceprintStoreTests
       VoiceprintExemplarPolicyTests
+      SpeakerVoiceprintMatcherTests
       MeetingSummaryBackendTests
       MeetingResummarizationPolicyTests
       MeetingTemplateResolutionTests
