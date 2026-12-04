@@ -372,12 +372,13 @@ extension DictationStore {
         }
     }
 
-    /// How many exemplar voices the person (merges resolved) keeps.
+    /// How many exemplar voices the person (merges resolved) is recognized by: at most
+    /// `VoiceprintExemplars.maximumPerPerson`, merged people included (`activeExemplarRows`).
     public func voiceprintCount(personID: String) throws -> Int {
         try withChatDatabase { db in
             guard try Self.tableExists(Self.voiceprintsTable, db: db) else { return 0 }
             let person = try Self.resolvedPersonID(personID, db: db)
-            return try Self.exemplarRows(db: db).filter { $0.personID == person }.count
+            return try Self.activeExemplarRows(db: db).filter { $0.personID == person }.count
         }
     }
 
@@ -475,12 +476,31 @@ extension DictationStore {
         let id: Int64
         /// Resolved through active merges.
         let personID: String
+        /// As written: the person the exemplar was admitted for.
+        let storedPersonID: String
         let embedding: [Float]
         let isManual: Bool
         let createdAt: Double
+
+        var exemplar: VoiceprintExemplars.Exemplar {
+            .init(id: id, embedding: embedding, isManual: isManual, createdAt: createdAt)
+        }
     }
 
-    /// Every usable exemplar of the current embedder.
+    /// The exemplars each person (merges resolved) is matched by. Admission keeps each person
+    /// as written at the cap, so only a People merge can give one person more: then the cap is
+    /// applied over the merged person by the admission rule (`VoiceprintExemplars.selection`),
+    /// without deleting anything, so undoing the merge gives each side its own voices back.
+    static func activeExemplarRows(db: OpaquePointer?) throws -> [ExemplarRow] {
+        let rows = try exemplarRows(db: db)
+        return Dictionary(grouping: rows, by: \.personID).values.flatMap { personRows -> [ExemplarRow] in
+            guard personRows.count > VoiceprintExemplars.maximumPerPerson else { return personRows }
+            let kept = Set(VoiceprintExemplars.selection(personRows.map(\.exemplar)).compactMap(\.id))
+            return personRows.filter { kept.contains($0.id) }
+        }.sorted { $0.id < $1.id }
+    }
+
+    /// Every usable exemplar of the current embedder, merged people included.
     static func exemplarRows(db: OpaquePointer?) throws -> [ExemplarRow] {
         guard try tableExists(voiceprintsTable, db: db) else { return [] }
         let rows = try voiceRows("""
@@ -492,7 +512,7 @@ extension DictationStore {
         return try rows.compactMap { id, person, blob, origin, createdAt in
             guard let embedding = blob.flatMap(SpeakerVoiceVector.decode), SpeakerVoiceVector.isUsable(embedding) else { return nil }
             if resolved[person] == nil { resolved[person] = try resolvedPersonID(person, db: db) }
-            return ExemplarRow(id: id, personID: resolved[person] ?? person, embedding: embedding,
+            return ExemplarRow(id: id, personID: resolved[person] ?? person, storedPersonID: person, embedding: embedding,
                                isManual: origin == MeetingSpeaker.Assignment.manual.rawValue, createdAt: createdAt)
         }
     }
@@ -514,10 +534,14 @@ extension DictationStore {
             let embedding = voice.0.flatMap(SpeakerVoiceVector.normalized),
             voice.1 >= VoiceprintExemplars.minimumSpeechSeconds else { return }
         let person = try resolvedPersonID(personID, db: db)
-        let existing = try exemplarRows(db: db).filter { $0.personID == person && $0.embedding.count == embedding.count }
+        // Admitted among the exemplars written for this person only: the cap holds per person
+        // as written, and a merged-in person's voices are never deleted for a newcomer, so the
+        // merge stays undoable. Over the merged person the cap holds at read
+        // (`activeExemplarRows`).
+        let existing = try exemplarRows(db: db).filter { $0.storedPersonID == person && $0.embedding.count == embedding.count }
         let admission = VoiceprintExemplars.admit(
             .init(id: nil, embedding: embedding, isManual: isManual, createdAt: now.timeIntervalSince1970),
-            into: existing.map { .init(id: $0.id, embedding: $0.embedding, isManual: $0.isManual, createdAt: $0.createdAt) }
+            into: existing.map(\.exemplar)
         )
         switch admission {
         case .reject:

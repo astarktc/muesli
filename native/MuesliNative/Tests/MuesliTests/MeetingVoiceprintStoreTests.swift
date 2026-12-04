@@ -126,6 +126,42 @@ struct MeetingVoiceprintStoreTests {
         #expect(try store.voiceprintCount(personID: source) == 1)
     }
 
+    @Test("two people merged at the cap keep 20 voices together, and the undo gives each its own 20 back")
+    func mergeKeepsCap() throws {
+        let store = try makeStore()
+        func person(_ identifier: String, _ name: String) throws -> String {
+            let meetingID = try makeMeeting(store)
+            try store.attachMeetingParticipant(meetingID: meetingID, participant: .init(
+                participantIdentifier: identifier, displayName: name, emailAddress: "ada@example.test"))
+            return try #require(store.meetingSpeakerPeople(meetingID: meetingID).first?.personID)
+        }
+        func enrol(_ person: String, axis: Int) throws {
+            let meetingID = try recordMeeting(store, voice: Self.voice(axis))
+            _ = try store.addMeetingSpeakerPerson(meetingID: meetingID, .existing(personID: person))
+            try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: person, nameLabel: "Ada Lovelace")
+        }
+        let source = try person("contact:one", "Ada Lovelace")
+        let target = try person("email:ada@example.test", "Ada L")
+        for axis in 0..<20 { try enrol(source, axis: axis) }
+        for axis in 20..<40 { try enrol(target, axis: axis) }
+        #expect(try store.voiceprintCount(personID: source) == 20)
+
+        try store.mergeMeetingPeople(targetID: target, sourceID: source)
+        #expect(try store.voiceprintCount(personID: target) == 20)
+        let later = try makeMeeting(store)
+        let matched = try store.withChatDatabase { db in
+            try DictationStore.voiceCandidates(meetingID: later, ownVoice: false, db: db).people
+        }
+        #expect(matched.map(\.exemplars.count) == [20])
+        try enrol(target, axis: 40)
+        #expect(try store.voiceprintCount(personID: target) == 20)
+
+        let merge = try #require(store.meetingPeopleMergeHistory().first)
+        try store.undoMeetingPeopleMerge(id: merge.id)
+        #expect(try store.voiceprintCount(personID: source) == 20)
+        #expect(try store.voiceprintCount(personID: target) == 20)
+    }
+
     @Test("the purge sweep drops a deleted meeting's speakers, and voices whose person is gone")
     func purgeSweep() throws {
         let store = try makeStore()
@@ -303,6 +339,18 @@ struct VoiceprintExemplarPolicyTests {
         let existing = [exemplar(1, [0: 1], manual: false, at: 1), exemplar(2, [2: 1], manual: false, at: 2)]
         #expect(VoiceprintExemplars.admit(exemplar(nil, [0: 1, 1: 0.01], manual: false), into: existing, maximum: 2) == .addReplacing(id: 1))
         #expect(VoiceprintExemplars.admit(exemplar(nil, [0: 1], manual: false), into: existing, maximum: 2) == .addReplacing(id: 1))
+    }
+
+    @Test("over the cap, as after a merge, the admission rule picks who stays")
+    func selectionOverCap() {
+        let merged = [
+            exemplar(1, [0: 1], at: 1), exemplar(2, [0: 1, 1: 0.01], at: 2),
+            exemplar(3, [4: 1], manual: false, at: 3), exemplar(4, [4: 1, 5: 0.01], manual: false, at: 4),
+            exemplar(5, [6: 1], manual: false, at: 5),
+        ]
+        // The automatic near-duplicates go, older first; the manual pair stays though more alike.
+        #expect(VoiceprintExemplars.selection(merged, maximum: 3).map(\.id) == [1, 2, 5])
+        #expect(VoiceprintExemplars.selection(merged, maximum: 5) == merged)
     }
 
     @Test("an exemplar named by hand is never dropped for one from a confirmed automatic match")
