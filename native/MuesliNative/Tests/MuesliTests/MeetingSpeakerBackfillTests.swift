@@ -202,6 +202,29 @@ struct SpeakerBackfillStoreTests {
         #expect(try store.speakerBackfillQueue().map(\.meetingID) == [inRoom], "a processed meeting is not taken again")
     }
 
+    @Test("a meeting whose speaker rows all went stale under a replaced transcript is queued and backfilled again")
+    func staleRowsAreQueuedAgain() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store, transcript: Self.oneOnOne)
+        try store.recordBackfillSpeakers(meetingID: meetingID, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
+        ])
+        #expect(try store.speakerBackfillQueue().isEmpty)
+
+        // A Replace from the other Mac brings a transcript none of the rows' lines are in.
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: "[11:00:00] Speaker 1: New words.\n[11:00:04] Speaker 2: Another voice.")
+        #expect(try store.meetingSpeakers(meetingID: meetingID).isEmpty)
+        #expect(try store.speakerBackfillQueue().map(\.meetingID) == [meetingID])
+        try store.recordBackfillSpeakers(meetingID: meetingID, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: Voice.voice(1), speechSeconds: 30),
+        ])
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
+        #expect(rows.map(\.lineTimes) == [["11:00:00"], ["11:00:04"]])
+        #expect(rows.allSatisfy { $0.hasVoice })
+    }
+
     @Test("a one-on-one proposes its other invitee, checked, and your own voice; nothing changes until accepted")
     func oneOnOneProposal() throws {
         let store = try makeStore()
