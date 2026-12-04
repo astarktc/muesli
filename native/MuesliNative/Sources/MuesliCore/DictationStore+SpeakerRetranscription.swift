@@ -19,12 +19,7 @@ extension DictationStore {
             try Self.voiceTransaction(db: db) {
                 try Self.createSpeakerTables(db: db)
                 let previous = try Self.speakerRows(meetingID: meetingID, db: db)
-                var previousVoices: [String: [[Float]]] = [:]
-                for row in previous where row.assignment == .manual || row.assignment == .confirmed {
-                    guard let personID = row.personID else { continue }
-                    let voice = try Self.speakerEmbedding(meetingID: meetingID, speakerKey: row.speakerKey, db: db)
-                    previousVoices[personID, default: []].append(contentsOf: [voice].compactMap { $0 })
-                }
+                let candidates = try Self.retranscriptionCandidates(meetingID: meetingID, previous: previous, db: db)
                 try Self.voiceExecute("DELETE FROM \(Self.meetingSpeakersTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
                 try Self.clearScanFailures(meetingID: meetingID, db: db)
 
@@ -38,20 +33,41 @@ extension DictationStore {
                     recorded.append((observation, lineRefs))
                 }
 
-                let me = try Self.selfPersonID(db: db)
-                let attendees = try Self.calendarAttendees(meetingID: meetingID, db: db).union(previousVoices.keys)
-                    .subtracting([me].compactMap { $0 })
-                let enrolled = Dictionary(grouping: try Self.activeExemplarRows(db: db), by: \.personID)
-                let field: SpeakerVoiceprintMatcher.Field = attendees.isEmpty ? .everyone : .attendees
-                let candidateIDs = field == .attendees ? attendees : Set(enrolled.keys).subtracting([me].compactMap { $0 })
-                let people = candidateIDs.sorted().compactMap { personID -> SpeakerVoiceprintMatcher.Person? in
-                    let voices = (enrolled[personID]?.map(\.embedding) ?? []) + (previousVoices[personID] ?? [])
-                    return voices.isEmpty ? nil : SpeakerVoiceprintMatcher.Person(personID: personID, exemplars: voices)
-                }
                 let named = try recognize(recorded, meetingID: meetingID, channel: Self.mixChannel, transcript: transcript,
-                                          now: now, db: db, candidates: (people, field))
+                                          now: now, db: db, candidates: candidates)
                 if named != transcript { try writeTranscript(named, meetingID: meetingID, db: db) }
             }
         }
+    }
+
+    /// Who a re-transcribed meeting's voices may be: its calendar people plus everyone its
+    /// `previous` rows named by hand or confirmed (everyone enrolled when that is no one),
+    /// never you. Each is matched by at most `VoiceprintExemplars.maximumPerPerson` voices, picked
+    /// by the admission rule (`VoiceprintExemplars.selection`) from all their exemplars, merged
+    /// people's included, and those rows' voices together.
+    static func retranscriptionCandidates(
+        meetingID: Int64, previous: [MeetingSpeaker], db: OpaquePointer?
+    ) throws -> (people: [SpeakerVoiceprintMatcher.Person], field: SpeakerVoiceprintMatcher.Field) {
+        var previousVoices: [String: [VoiceprintExemplars.Exemplar]] = [:]
+        for row in previous where row.assignment == .manual || row.assignment == .confirmed {
+            guard let personID = row.personID,
+                  let voice = try speakerEmbedding(meetingID: meetingID, speakerKey: row.speakerKey, db: db) else { continue }
+            // Ranked as the newest voice, as an exemplar admitted now would be.
+            previousVoices[personID, default: []].append(
+                .init(id: nil, embedding: voice, isManual: row.assignment == .manual, createdAt: .infinity)
+            )
+        }
+        let me = try selfPersonID(db: db)
+        let attendees = try calendarAttendees(meetingID: meetingID, db: db).union(previousVoices.keys)
+            .subtracting([me].compactMap { $0 })
+        let stored = Dictionary(grouping: try exemplarRows(db: db), by: \.personID)
+        let field: SpeakerVoiceprintMatcher.Field = attendees.isEmpty ? .everyone : .attendees
+        let candidateIDs = field == .attendees ? attendees : Set(stored.keys).subtracting([me].compactMap { $0 })
+        let people = candidateIDs.sorted().compactMap { personID -> SpeakerVoiceprintMatcher.Person? in
+            let pool = (stored[personID]?.map(\.exemplar) ?? []) + (previousVoices[personID] ?? [])
+            let voices = VoiceprintExemplars.selection(pool).map(\.embedding)
+            return voices.isEmpty ? nil : SpeakerVoiceprintMatcher.Person(personID: personID, exemplars: voices)
+        }
+        return (people, field)
     }
 }
