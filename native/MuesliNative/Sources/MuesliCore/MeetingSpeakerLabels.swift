@@ -103,45 +103,134 @@ public enum MeetingSpeakerLabels {
 /// between `] ` and the first `:`. "Speaker 1" never matches "Speaker 12", and a label quoted
 /// inside a line's text is never changed.
 public enum MeetingSpeakerRewrite {
+    /// Which line of a transcript a speaker line is, independent of its label: its timestamp, a
+    /// digest of everything after the label (the colon and the text), and which occurrence of
+    /// that pair it is in transcript order. Renaming rewrites only labels, so it changes none of
+    /// the three: two speakers that come to share a name keep their own lines even when both
+    /// speak in the same second, and a transcript that gains lines before them (a resumed
+    /// meeting) still finds them. A line whose text another writer changed no longer resolves.
+    /// Kept in our own table, never in the transcript.
+    public struct LineRef: Codable, Hashable, Sendable {
+        public let timestamp: String
+        public let digest: String
+        public let occurrence: Int
+
+        public init(timestamp: String, digest: String, occurrence: Int) {
+            self.timestamp = timestamp
+            self.digest = digest
+            self.occurrence = occurrence
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case timestamp = "t", digest = "d", occurrence = "n"
+        }
+    }
+
     public struct SpeakerLine: Equatable, Sendable {
         public let timestamp: String
         public let label: String
+        public let ref: LineRef
     }
 
     /// Every timestamped line whose label passes the transcript view's speaker rule.
     public static func speakerLines(in transcript: String) -> [SpeakerLine] {
-        transcript.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
-            guard let prefix = prefix(of: line),
-                  MeetingSpeakerLabels.isSpeakerLabel(String(line[prefix.label]), timestamped: true) else { return nil }
-            return SpeakerLine(timestamp: String(line[prefix.timestamp]), label: String(line[prefix.label]))
+        prefixedLines(in: transcript).compactMap { line in
+            guard MeetingSpeakerLabels.isSpeakerLabel(line.label, timestamped: true) else { return nil }
+            return SpeakerLine(timestamp: line.ref.timestamp, label: line.label, ref: line.ref)
         }
     }
 
     /// Timestamps of the lines labelled exactly `label`, in transcript order.
     public static func timestamps(of label: String, in transcript: String) -> [String] {
-        transcript.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
-            guard let prefix = prefix(of: line), line[prefix.label] == label else { return nil }
-            return String(line[prefix.timestamp])
+        lines(of: label, in: transcript).map(\.timestamp)
+    }
+
+    /// The lines labelled exactly `label`, in transcript order.
+    public static func lines(of label: String, in transcript: String) -> [LineRef] {
+        prefixedLines(in: transcript).filter { $0.label == label }.map(\.ref)
+    }
+
+    /// The label each line carries now; a line that no longer exists is absent.
+    public static func labels(in transcript: String) -> [LineRef: String] {
+        Dictionary(prefixedLines(in: transcript).map { ($0.ref, $0.label) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// The line behind each of the transcript view's messages, keyed by message index (its
+    /// `TranscriptChatMessage.id`: messages count the non-blank lines), for the messages whose
+    /// line has a `[<timestamp>] <label>:` prefix.
+    public static func linesByMessage(in transcript: String) -> [Int: LineRef] {
+        var lines: [Int: LineRef] = [:]
+        var message = 0
+        var refs = Occurrences()
+        for line in transcript.split(separator: "\n", omittingEmptySubsequences: false) {
+            let ref = prefix(of: line).map { refs.ref(line, $0) }
+            if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            lines[message] = ref
+            message += 1
+        }
+        return lines
+    }
+
+    /// Relabels every line labelled exactly `label` as `newLabel`.
+    public static func rewrite(_ transcript: String, label: String, to newLabel: String) -> String {
+        rewrite(transcript, lines: nil, label: label, to: newLabel).transcript
+    }
+
+    /// Relabels the lines in `lines` that carry `label` as `newLabel`, and returns the lines it
+    /// changed. A line of `lines` that no longer carries `label` is left alone and missing from
+    /// `rewritten`, so a caller can tell the transcript changed under it.
+    public static func rewrite(
+        _ transcript: String,
+        lines: Set<LineRef>?,
+        label: String,
+        to newLabel: String
+    ) -> (transcript: String, rewritten: [LineRef]) {
+        var rewritten: [LineRef] = []
+        var refs = Occurrences()
+        let rewrittenLines = transcript.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            guard let prefix = prefix(of: line) else { return String(line) }
+            let ref = refs.ref(line, prefix)
+            guard line[prefix.label] == label, lines?.contains(ref) ?? true else { return String(line) }
+            rewritten.append(ref)
+            return String(line[..<prefix.label.lowerBound]) + newLabel + String(line[prefix.label.upperBound...])
+        }
+        return (rewrittenLines.joined(separator: "\n"), rewritten)
+    }
+
+    /// Every line with a `[<timestamp>] <label>:` prefix, whatever its label.
+    private static func prefixedLines(in transcript: String) -> [(ref: LineRef, label: String)] {
+        var refs = Occurrences()
+        return transcript.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
+            guard let prefix = prefix(of: line) else { return nil }
+            return (refs.ref(line, prefix), String(line[prefix.label]))
         }
     }
 
-    /// Relabels the lines labelled exactly `label` as `newLabel`; with `timestamps`, only the
-    /// lines at those times. Returns the transcript and the timestamps of the lines changed.
-    public static func rewrite(
-        _ transcript: String,
-        label: String,
-        to newLabel: String,
-        onlyAt timestamps: Set<String>? = nil
-    ) -> (transcript: String, rewritten: [String]) {
-        var rewritten: [String] = []
-        let lines = transcript.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-            guard let prefix = prefix(of: line), line[prefix.label] == label else { return String(line) }
+    /// Numbers the lines with one timestamp and text in transcript order.
+    private struct Occurrences {
+        private var seen: [String: Int] = [:]
+
+        mutating func ref(
+            _ line: Substring, _ prefix: (timestamp: Range<Substring.Index>, label: Range<Substring.Index>)
+        ) -> LineRef {
             let timestamp = String(line[prefix.timestamp])
-            if let timestamps, !timestamps.contains(timestamp) { return String(line) }
-            rewritten.append(timestamp)
-            return String(line[..<prefix.label.lowerBound]) + newLabel + String(line[prefix.label.upperBound...])
+            let digest = MeetingSpeakerRewrite.digest(line[prefix.label.upperBound...])
+            let key = timestamp + "|" + digest
+            let occurrence = seen[key, default: 0]
+            seen[key] = occurrence + 1
+            return LineRef(timestamp: timestamp, digest: digest, occurrence: occurrence)
         }
-        return (lines.joined(separator: "\n"), rewritten)
+    }
+
+    /// 64-bit FNV-1a of the UTF-8 bytes, in hex: stable across launches and Macs, unlike `Hasher`.
+    private static func digest(_ text: Substring) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        let hex = String(hash, radix: 16)
+        return String(repeating: "0", count: 16 - hex.count) + hex
     }
 
     /// `[<timestamp>] <label>:` at the start of a line (after optional indentation).

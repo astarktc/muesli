@@ -24,14 +24,14 @@ extension MuesliController {
     func nameMeetingSpeaker(
         meetingID: Int64,
         label: String,
-        at timestamp: String?,
+        at line: MeetingSpeakerRewrite.LineRef?,
         person: MeetingSpeakerPerson,
         nameLabel: String
     ) async throws {
         try await onSpeakerStore { store in
             let personID = try store.addMeetingSpeakerPerson(meetingID: meetingID, person)
             try store.nameMeetingSpeaker(
-                meetingID: meetingID, label: label, at: timestamp, personID: personID, nameLabel: nameLabel
+                meetingID: meetingID, label: label, at: line, personID: personID, nameLabel: nameLabel
             )
         }
         NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meetingID)
@@ -40,10 +40,10 @@ extension MuesliController {
 
     /// "This is me": the speaker whose lines carry `label` becomes you, shown as "You", and its
     /// voice an exemplar of yours. You must have been chosen (`setSelfPerson`).
-    func nameMeetingSpeakerAsMe(meetingID: Int64, label: String, at timestamp: String?) async throws {
+    func nameMeetingSpeakerAsMe(meetingID: Int64, label: String, at line: MeetingSpeakerRewrite.LineRef?) async throws {
         try await onSpeakerStore { store in
             guard let me = try store.selfPerson() else { throw MeetingSpeakerNamingError.personNotFound }
-            try store.nameMeetingSpeaker(meetingID: meetingID, label: label, at: timestamp, personID: me.personID, nameLabel: "You")
+            try store.nameMeetingSpeaker(meetingID: meetingID, label: label, at: line, personID: me.personID, nameLabel: "You")
         }
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }

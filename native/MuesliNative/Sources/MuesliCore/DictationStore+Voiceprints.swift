@@ -35,15 +35,32 @@ public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
     public let assignment: Assignment?
     /// Cosine similarity of the voice match behind an `auto`, `suggested` or `confirmed` row.
     public let score: Double?
-    /// Timestamps of this speaker's lines, so that two speakers given one name stay apart.
-    public let lineTimes: [String]
+    /// This speaker's lines, so that two speakers given one name stay apart
+    /// (`MeetingSpeakerRewrite.LineRef`).
+    public let lineRefs: [MeetingSpeakerRewrite.LineRef]
     public let hasVoice: Bool
 
     public var id: String { speakerKey }
+    /// Times of this speaker's lines, each once, in transcript order.
+    public var lineTimes: [String] {
+        var seen = Set<String>()
+        return lineRefs.map(\.timestamp).filter { seen.insert($0).inserted }
+    }
     /// The transcript shows this row's person.
     public var isNamed: Bool { assignment == .manual || assignment == .auto || assignment == .confirmed }
     /// A person is offered for confirmation; the transcript keeps the label.
     public var isProposal: Bool { assignment == .suggested || assignment == .backfill }
+
+    /// The speaker behind a line labelled `label`: the one row with that label that owns `line`.
+    /// Without a line, the row only when no other row shares the label. Never a guess between
+    /// speakers that share a name.
+    public static func owner(
+        ofLabel label: String, line: MeetingSpeakerRewrite.LineRef?, among speakers: [MeetingSpeaker]
+    ) -> MeetingSpeaker? {
+        let sharing = speakers.filter { $0.label == label }
+        if let line { return sharing.first { $0.lineRefs.contains(line) } }
+        return sharing.count == 1 ? sharing.first : nil
+    }
 }
 
 /// Who a speaker is being named as.
@@ -59,6 +76,7 @@ public enum MeetingSpeakerNamingError: Error, LocalizedError, Equatable {
     case speakerNotFound
     case personNotFound
     case ambiguousSpeaker
+    case transcriptChanged
 
     public var errorDescription: String? {
         switch self {
@@ -66,7 +84,8 @@ public enum MeetingSpeakerNamingError: Error, LocalizedError, Equatable {
         case .invalidName: return "Use a name of up to four words and 32 characters, without digits or colons."
         case .speakerNotFound: return "That speaker is no longer in the transcript."
         case .personNotFound: return "That person no longer exists."
-        case .ambiguousSpeaker: return "Several speakers share this name. Unname them from the Speakers list instead."
+        case .ambiguousSpeaker: return "Several speakers share this name. Use the Speakers list, or right-click one of their lines."
+        case .transcriptChanged: return "The transcript changed since this speaker's lines were recorded. Nothing was renamed."
         }
     }
 }
@@ -151,13 +170,13 @@ extension DictationStore {
         }
     }
 
-    /// Names the speaker whose lines carry `label` (at `timestamp`, when several speakers share
-    /// it) as `personID`, shown as `nameLabel`: one transaction rewrites the speaker's line
-    /// prefixes in the transcript and records the link as a manual assignment.
+    /// Names the speaker whose lines carry `label` (the one that owns `line`, when several
+    /// speakers share it) as `personID`, shown as `nameLabel`: one transaction rewrites the
+    /// speaker's line prefixes in the transcript and records the link as a manual assignment.
     public func nameMeetingSpeaker(
         meetingID: Int64,
         label: String,
-        at timestamp: String? = nil,
+        at line: MeetingSpeakerRewrite.LineRef? = nil,
         personID: String,
         nameLabel: String,
         now: Date = Date()
@@ -170,11 +189,11 @@ extension DictationStore {
                 // A name, or "You" for you ("This is me").
                 guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
-                let speaker = try Self.speakerForLabel(label, at: timestamp, meetingID: meetingID, transcript: transcript, db: db)
-                let lineTimes = try relabel(speaker, to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
+                let speaker = try Self.speakerForLabel(label, at: line, meetingID: meetingID, transcript: transcript, db: db)
+                try relabel(speaker, to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
                 try Self.upsertSpeaker(
                     meetingID: meetingID, key: speaker.key, label: nameLabel, channel: speaker.channel,
-                    personID: personID, assignment: .manual, score: nil, lineTimes: lineTimes, now: now, db: db
+                    personID: personID, assignment: .manual, score: nil, lineRefs: speaker.lineRefs, now: now, db: db
                 )
                 try Self.storeExemplar(meetingID: meetingID, speakerKey: speaker.key, personID: personID,
                                        isManual: true, now: now, db: db)
@@ -191,13 +210,12 @@ extension DictationStore {
                       let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey })
                 else { throw MeetingSpeakerNamingError.speakerNotFound }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
-                let speaker = ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
-                let lineTimes = try relabel(speaker, to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
+                try relabel(ResolvedSpeaker(row), to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
                 let wasMatch = row.assignment == .auto || row.assignment == .suggested || row.assignment == .backfill
                 try Self.upsertSpeaker(
                     meetingID: meetingID, key: row.speakerKey, label: row.speakerKey, channel: row.channel,
                     personID: wasMatch ? row.personID : nil, assignment: wasMatch ? .rejected : nil,
-                    score: wasMatch ? row.score : nil, lineTimes: lineTimes, now: now, db: db
+                    score: wasMatch ? row.score : nil, lineRefs: row.lineRefs, now: now, db: db
                 )
                 try Self.removeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, db: db)
             }
@@ -235,16 +253,14 @@ extension DictationStore {
                 if offset > 0, channel == "system" {
                     (transcript, observations) = Self.renumbered(transcript, observations, by: offset)
                 }
-                var recorded: [(MeetingSpeakerObservation, [String])] = []
+                var recorded: [(MeetingSpeakerObservation, [MeetingSpeakerRewrite.LineRef])] = []
                 for observation in observations {
-                    var seen = Set<String>()
-                    let lineTimes = MeetingSpeakerRewrite.timestamps(of: observation.key, in: transcript)
-                        .filter { seen.insert($0).inserted }
-                    guard !lineTimes.isEmpty else { continue }
+                    let lineRefs = MeetingSpeakerRewrite.lines(of: observation.key, in: transcript)
+                    guard !lineRefs.isEmpty else { continue }
                     try Self.insertObservedSpeaker(
-                        observation, meetingID: meetingID, channel: channel, lineTimes: lineTimes, now: now, db: db
+                        observation, meetingID: meetingID, channel: channel, lineRefs: lineRefs, now: now, db: db
                     )
-                    recorded.append((observation, lineTimes))
+                    recorded.append((observation, lineRefs))
                 }
                 return try recognize(recorded, meetingID: meetingID, channel: channel, transcript: transcript, now: now, db: db)
             }
@@ -263,14 +279,12 @@ extension DictationStore {
                 else { throw MeetingSpeakerNamingError.speakerNotFound }
                 guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
-                var lineTimes = row.lineTimes
                 if row.label != nameLabel {
-                    let speaker = ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
-                    lineTimes = try relabel(speaker, to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
+                    try relabel(ResolvedSpeaker(row), to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
                 }
                 try Self.upsertSpeaker(
                     meetingID: meetingID, key: row.speakerKey, label: nameLabel, channel: row.channel, personID: personID,
-                    assignment: .confirmed, score: row.score, lineTimes: lineTimes, now: now, db: db
+                    assignment: .confirmed, score: row.score, lineRefs: row.lineRefs, now: now, db: db
                 )
                 try Self.storeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, personID: personID,
                                        isManual: false, now: now, db: db)
@@ -342,7 +356,7 @@ extension DictationStore {
     /// Matches each recorded voice and applies the decisions to the rows and the transcript.
     /// `candidates` replaces the usual people (`voiceCandidates`) when given.
     func recognize(
-        _ recorded: [(MeetingSpeakerObservation, [String])], meetingID: Int64, channel: String,
+        _ recorded: [(MeetingSpeakerObservation, [MeetingSpeakerRewrite.LineRef])], meetingID: Int64, channel: String,
         transcript: String, now: Date, db: OpaquePointer?,
         candidates: (people: [SpeakerVoiceprintMatcher.Person], field: SpeakerVoiceprintMatcher.Field)? = nil
     ) throws -> String {
@@ -352,7 +366,7 @@ extension DictationStore {
         let (people, field) = try candidates ?? Self.voiceCandidates(meetingID: meetingID, ownVoice: isOwnSide, db: db)
         guard !people.isEmpty else { return transcript }
         var transcript = transcript
-        for (observation, lineTimes) in recorded {
+        for (observation, lineRefs) in recorded {
             guard let centroid = observation.centroid.flatMap(SpeakerVoiceVector.normalized),
                   observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds,
                   let decision = SpeakerVoiceprintMatcher.decide(centroid: centroid, people: people, field: field)
@@ -363,20 +377,22 @@ extension DictationStore {
                     $0.text(0)
                 }.first ?? nil
                 if let label = isOwnSide ? Self.selfLabel : name.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:)) {
-                    transcript = MeetingSpeakerRewrite.rewrite(transcript, label: observation.key, to: label, onlyAt: Set(lineTimes)).transcript
+                    transcript = MeetingSpeakerRewrite.rewrite(
+                        transcript, lines: Set(lineRefs), label: observation.key, to: label
+                    ).transcript
                     try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: label, channel: channel,
                                            personID: personID, assignment: .auto, score: Double(score),
-                                           lineTimes: lineTimes, now: now, db: db)
+                                           lineRefs: lineRefs, now: now, db: db)
                 } else {
                     // No usable label for the name: offer it instead.
                     try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: observation.key, channel: channel,
                                            personID: personID, assignment: .suggested, score: Double(score),
-                                           lineTimes: lineTimes, now: now, db: db)
+                                           lineRefs: lineRefs, now: now, db: db)
                 }
             case .suggestion(let personID, let score):
                 try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: observation.key, channel: channel,
                                        personID: personID, assignment: .suggested, score: Double(score),
-                                       lineTimes: lineTimes, now: now, db: db)
+                                       lineRefs: lineRefs, now: now, db: db)
             }
         }
         return transcript
@@ -457,19 +473,22 @@ extension DictationStore {
     }
 
     static func insertObservedSpeaker(
-        _ observation: MeetingSpeakerObservation, meetingID: Int64, channel: String, lineTimes: [String],
-        now: Date, db: OpaquePointer?
+        _ observation: MeetingSpeakerObservation, meetingID: Int64, channel: String,
+        lineRefs: [MeetingSpeakerRewrite.LineRef], now: Date, db: OpaquePointer?
     ) throws {
         let centroid = observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds
             ? observation.centroid.flatMap(SpeakerVoiceVector.normalized) : nil
-        let times = String(decoding: try JSONEncoder().encode(lineTimes), as: UTF8.self)
         try voiceExecute("""
             INSERT OR REPLACE INTO \(meetingSpeakersTable)
-                (meeting_id, speaker_key, label, channel, embedding, speech_seconds, embedder, line_times, updated_at)
+                (meeting_id, speaker_key, label, channel, embedding, speech_seconds, embedder, line_refs, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [.integer(meetingID), .text(observation.key), .text(observation.key), .text(channel),
                   centroid.map { .blob(SpeakerVoiceVector.encode($0)) } ?? .null, .real(observation.speechSeconds),
-                  .text(speakerEmbedder), .text(times), .real(now.timeIntervalSince1970)], db: db)
+                  .text(speakerEmbedder), .text(try encodedLineRefs(lineRefs)), .real(now.timeIntervalSince1970)], db: db)
+    }
+
+    static func encodedLineRefs(_ lineRefs: [MeetingSpeakerRewrite.LineRef]) throws -> String {
+        String(decoding: try JSONEncoder().encode(lineRefs), as: UTF8.self)
     }
 
     /// "Speaker N" becomes "Speaker N+offset" in the transcript's line prefixes and the keys,
@@ -480,7 +499,7 @@ extension DictationStore {
         var transcript = transcript
         let numbers = observations.compactMap { MeetingSpeakerLabels.systemSpeakerNumber($0.key) }.sorted(by: >)
         for number in numbers {
-            transcript = MeetingSpeakerRewrite.rewrite(transcript, label: "Speaker \(number)", to: "Speaker \(number + offset)").transcript
+            transcript = MeetingSpeakerRewrite.rewrite(transcript, label: "Speaker \(number)", to: "Speaker \(number + offset)")
         }
         let renamed = observations.map { observation in
             MeetingSpeakerLabels.systemSpeakerNumber(observation.key).map {
@@ -497,48 +516,60 @@ extension DictationStore {
         var key: String
         var label: String
         var channel: String
-        var lineTimes: [String]
+        var lineRefs: [MeetingSpeakerRewrite.LineRef]
+
+        init(key: String, label: String, channel: String, lineRefs: [MeetingSpeakerRewrite.LineRef]) {
+            self.key = key
+            self.label = label
+            self.channel = channel
+            self.lineRefs = lineRefs
+        }
+
+        init(_ row: MeetingSpeaker) {
+            self.init(key: row.speakerKey, label: row.label, channel: row.channel, lineRefs: row.lineRefs)
+        }
     }
 
-    /// The row whose lines carry `label`, or a new speaker for a diarized label with no row.
+    /// The speaker whose lines carry `label`: the row that owns `line` (`MeetingSpeaker.owner`),
+    /// or a new speaker for a diarized label no row carries. A line no longer in the transcript
+    /// with that label means the caller looked at another transcript than this one.
     private static func speakerForLabel(
-        _ label: String, at timestamp: String?, meetingID: Int64, transcript: String, db: OpaquePointer?
+        _ label: String, at line: MeetingSpeakerRewrite.LineRef?, meetingID: Int64, transcript: String,
+        db: OpaquePointer?
     ) throws -> ResolvedSpeaker {
+        if let line, MeetingSpeakerRewrite.labels(in: transcript)[line] != label {
+            throw MeetingSpeakerNamingError.transcriptChanged
+        }
         let rows = try speakerRows(meetingID: meetingID, db: db)
-        let sharing = rows.filter { $0.label == label }
-        if sharing.count == 1, let row = sharing.first {
-            return ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
+        if let row = MeetingSpeaker.owner(ofLabel: label, line: line, among: rows) { return ResolvedSpeaker(row) }
+        if rows.contains(where: { $0.label == label }) {
+            throw line == nil ? MeetingSpeakerNamingError.ambiguousSpeaker : MeetingSpeakerNamingError.speakerNotFound
         }
-        if sharing.count > 1 {
-            guard let timestamp, let row = sharing.first(where: { $0.lineTimes.contains(timestamp) })
-            else { throw MeetingSpeakerNamingError.ambiguousSpeaker }
-            return ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
-        }
-        guard MeetingSpeakerLabels.isDiarizedLabel(label),
-              !MeetingSpeakerRewrite.timestamps(of: label, in: transcript).isEmpty
+        let lineRefs = MeetingSpeakerRewrite.lines(of: label, in: transcript)
+        guard MeetingSpeakerLabels.isDiarizedLabel(label), !lineRefs.isEmpty
         else { throw MeetingSpeakerNamingError.speakerNotFound }
         let channel = rows.first(where: { $0.speakerKey == label })?.channel
             ?? (label.lowercased().hasPrefix("local speaker") ? "mic" : "system")
-        return ResolvedSpeaker(key: label, label: label, channel: channel, lineTimes: [])
+        return ResolvedSpeaker(key: label, label: label, channel: channel, lineRefs: lineRefs)
     }
 
-    /// Rewrites the speaker's line prefixes from its current label to `newLabel` and writes the
-    /// transcript back. While another speaker of the meeting shares the current label, only the
-    /// speaker's own lines (`lineTimes`) change. Returns the speaker's line times afterwards.
+    /// Rewrites the speaker's own lines (`lineRefs`) from its current label to `newLabel` and
+    /// writes the transcript back; no other line changes, whoever else shares the label. Every
+    /// one of those lines must still carry the label, and no other speaker may claim one of
+    /// them; otherwise nothing is written.
     func relabel(
         _ speaker: ResolvedSpeaker, to newLabel: String, meetingID: Int64, transcript: String, db: OpaquePointer?
-    ) throws -> [String] {
-        let others = try Self.speakerRows(meetingID: meetingID, db: db)
+    ) throws {
+        let lines = Set(speaker.lineRefs)
+        let claimed = try Self.speakerRows(meetingID: meetingID, db: db)
             .filter { $0.speakerKey != speaker.key && $0.label == speaker.label }
-        if !others.isEmpty, speaker.lineTimes.isEmpty { throw MeetingSpeakerNamingError.ambiguousSpeaker }
-        let only = speaker.lineTimes.isEmpty ? nil : Set(speaker.lineTimes)
-        let result = MeetingSpeakerRewrite.rewrite(transcript, label: speaker.label, to: newLabel, onlyAt: only)
+            .contains { !lines.isDisjoint(with: $0.lineRefs) }
+        if claimed { throw MeetingSpeakerNamingError.ambiguousSpeaker }
+        let result = MeetingSpeakerRewrite.rewrite(transcript, lines: lines, label: speaker.label, to: newLabel)
+        guard !lines.isEmpty, result.rewritten.count == lines.count else { throw MeetingSpeakerNamingError.transcriptChanged }
         if result.transcript != transcript {
             try writeTranscript(result.transcript, meetingID: meetingID, db: db)
         }
-        var seen = Set<String>()
-        let times = (result.rewritten.isEmpty ? speaker.lineTimes : result.rewritten).filter { seen.insert($0).inserted }
-        return times
     }
 
     /// The transcript of a meeting that is neither deleted nor still recording or processing.
@@ -601,7 +632,7 @@ extension DictationStore {
                 assigned_by TEXT,
                 score REAL,
                 embedder TEXT NOT NULL,
-                line_times TEXT NOT NULL DEFAULT '[]',
+                line_refs TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (meeting_id, speaker_key)
             )
@@ -626,13 +657,13 @@ extension DictationStore {
     static func speakerRows(meetingID: Int64, db: OpaquePointer?) throws -> [MeetingSpeaker] {
         guard try speakerTableExists(db: db) else { return [] }
         let rows = try voiceRows("""
-            SELECT speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, line_times,
+            SELECT speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, line_refs,
                    embedding IS NOT NULL
             FROM \(meetingSpeakersTable) WHERE meeting_id = ?
             """, [.integer(meetingID)], db: db) { row in
             (key: row.text(0) ?? "", label: row.text(1) ?? "", channel: row.text(2) ?? "", seconds: row.double(3),
              person: row.text(4), assignment: row.text(5).flatMap(MeetingSpeaker.Assignment.init(rawValue:)),
-             score: row.optionalDouble(6), lineTimes: row.text(7) ?? "[]", hasVoice: row.int(8) != 0)
+             score: row.optionalDouble(6), lineRefs: row.text(7) ?? "[]", hasVoice: row.int(8) != 0)
         }
         var speakers: [MeetingSpeaker] = []
         for row in rows {
@@ -640,11 +671,11 @@ extension DictationStore {
             let name = try person.flatMap { id in
                 try voiceRows("SELECT display_name FROM meeting_people WHERE id = ?", [.text(id)], db: db) { $0.text(0) }.first ?? nil
             }
-            let lineTimes = (try? JSONDecoder().decode([String].self, from: Data(row.lineTimes.utf8))) ?? []
+            let lineRefs = (try? JSONDecoder().decode([MeetingSpeakerRewrite.LineRef].self, from: Data(row.lineRefs.utf8))) ?? []
             speakers.append(MeetingSpeaker(
                 meetingID: meetingID, speakerKey: row.key, label: row.label, channel: row.channel,
                 speechSeconds: row.seconds, personID: person, personName: name, assignment: row.assignment,
-                score: row.score, lineTimes: lineTimes, hasVoice: row.hasVoice
+                score: row.score, lineRefs: lineRefs, hasVoice: row.hasVoice
             ))
         }
         return speakers.sorted { speakerOrder($0.speakerKey) < speakerOrder($1.speakerKey) }
@@ -658,19 +689,19 @@ extension DictationStore {
     /// Writes the row's naming columns, keeping its voice (embedding, speech, embedder) when it exists.
     static func upsertSpeaker(
         meetingID: Int64, key: String, label: String, channel: String, personID: String?,
-        assignment: MeetingSpeaker.Assignment?, score: Double?, lineTimes: [String], now: Date, db: OpaquePointer?
+        assignment: MeetingSpeaker.Assignment?, score: Double?, lineRefs: [MeetingSpeakerRewrite.LineRef], now: Date,
+        db: OpaquePointer?
     ) throws {
-        let times = String(decoding: try JSONEncoder().encode(lineTimes), as: UTF8.self)
         try voiceExecute("""
             INSERT INTO \(meetingSpeakersTable)
-                (meeting_id, speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, embedder, line_times, updated_at)
+                (meeting_id, speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, embedder, line_refs, updated_at)
             VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(meeting_id, speaker_key) DO UPDATE SET
                 label = excluded.label, person_id = excluded.person_id, assigned_by = excluded.assigned_by,
-                score = excluded.score, line_times = excluded.line_times, updated_at = excluded.updated_at
+                score = excluded.score, line_refs = excluded.line_refs, updated_at = excluded.updated_at
             """, [.integer(meetingID), .text(key), .text(label), .text(channel), personID.map(VoiceValue.text) ?? .null,
                   assignment.map { .text($0.rawValue) } ?? .null, score.map(VoiceValue.real) ?? .null,
-                  .text(speakerEmbedder), .text(times), .real(now.timeIntervalSince1970)], db: db)
+                  .text(speakerEmbedder), .text(try encodedLineRefs(lineRefs)), .real(now.timeIntervalSince1970)], db: db)
     }
 
     /// Follows active merges from a person id to the person that now owns it.
