@@ -14,35 +14,67 @@ extension MuesliController {
     /// Records one past meeting's voices and proposals. A missing or unreadable recording still
     /// records the meeting's labels (without voices), so it is not taken again and a one-on-one
     /// can still be proposed. Cancellation records nothing.
+    ///
+    /// The voices are aligned to the transcript the meeting had when queued. When the store
+    /// reports that the transcript or the recording changed meanwhile (Edit Transcript during
+    /// the scan, say), the meeting is aligned again as it is now, from the same diarization
+    /// while the recording is the same; after `backfillAlignAttempts` it stays queued.
     func backfillSpeakers(
-        of meeting: SpeakerBackfillMeeting,
+        of queued: SpeakerBackfillMeeting,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
-        var observations: [MeetingSpeakerObservation] = []
-        if FileManager.default.fileExists(atPath: meeting.recordingPath) {
-            let coordinator = transcriptionCoordinator
-            await coordinator.preloadDiarizer(trigger: .unspecified)
-            try Task.checkCancellation()
-            do {
-                let result = try await coordinator.diarizeRecordedAudioWithCentroids(
-                    at: URL(fileURLWithPath: meeting.recordingPath), progress: progress
-                )
-                observations = MeetingSpeakerCapture.backfillObservations(
+        var meeting = queued
+        var diarized: (path: String, result: RecordedAudioDiarizationResult?)?
+        for _ in 0..<Self.backfillAlignAttempts {
+            if diarized?.path != meeting.recordingPath {
+                diarized = (meeting.recordingPath, try await diarizeForBackfill(meeting, progress: progress))
+            }
+            let observations = diarized?.result.map {
+                MeetingSpeakerCapture.backfillObservations(
                     transcript: meeting.transcript, timelineStart: meeting.timelineStart,
-                    segments: result.segments, centroids: result.speakerCentroids
+                    segments: $0.segments, centroids: $0.speakerCentroids
                 )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try Task.checkCancellation()
-                fputs("[speakers] backfill: meeting \(meeting.meetingID) could not be diarized; labels recorded without voices\n", stderr)
+            } ?? []
+            try Task.checkCancellation()
+            let scanned = meeting
+            switch try await onSpeakerStore({ try $0.recordBackfillSpeakers(scanned, observations: observations) }) {
+            case .recorded:
+                fputs("[speakers] backfill: meeting \(meeting.meetingID) recorded \(observations.count) voices\n", stderr)
+                speakerNamesDidChange(meetingID: meeting.meetingID, transcriptChanged: false)
+                return
+            case .notQueued:
+                return
+            case .changed:
+                fputs("[speakers] backfill: meeting \(meeting.meetingID) changed during the scan; aligning again\n", stderr)
+                guard let current = try await onSpeakerStore({ try $0.speakerBackfillQueue(meetingID: scanned.meetingID) }).first
+                else { return }
+                meeting = current
             }
         }
+        fputs("[speakers] backfill: meeting \(meeting.meetingID) kept changing; left queued\n", stderr)
+    }
+
+    static let backfillAlignAttempts = 3
+
+    /// The saved recording's diarization, or nil when the file is missing or unreadable.
+    private func diarizeForBackfill(
+        _ meeting: SpeakerBackfillMeeting, progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> RecordedAudioDiarizationResult? {
+        guard FileManager.default.fileExists(atPath: meeting.recordingPath) else { return nil }
+        let coordinator = transcriptionCoordinator
+        await coordinator.preloadDiarizer(trigger: .unspecified)
         try Task.checkCancellation()
-        let captured = observations
-        try await onSpeakerStore { try $0.recordBackfillSpeakers(meetingID: meeting.meetingID, observations: captured) }
-        fputs("[speakers] backfill: meeting \(meeting.meetingID) recorded \(captured.count) voices\n", stderr)
-        speakerNamesDidChange(meetingID: meeting.meetingID, transcriptChanged: false)
+        do {
+            return try await coordinator.diarizeRecordedAudioWithCentroids(
+                at: URL(fileURLWithPath: meeting.recordingPath), progress: progress
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            fputs("[speakers] backfill: meeting \(meeting.meetingID) could not be diarized; labels recorded without voices\n", stderr)
+            return nil
+        }
     }
 
     func speakerBackfillReview() async throws -> [SpeakerBackfillProposal] {
