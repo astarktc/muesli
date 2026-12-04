@@ -1360,6 +1360,7 @@ public final class MuesliController: NSObject {
         installICloudPersistentSyncObservers()
         cleanupSwapRecoveryTask = recoverInterruptedCleanupModelSwaps()
         refreshSettingsModelAvailability()
+        purgeOrphanedVoiceData()
         checkCleanupModelUpdates()
 
         statusBarController = StatusBarController(controller: self, runtime: runtime)
@@ -7244,6 +7245,7 @@ public final class MuesliController: NSObject {
                     if error is CancellationError { throw error }
                     throw MeetingRetranscriptionError.failedToSave(underlying: error)
                 }
+                self.meetingWasRetranscribed(meetingID: meeting.id)
 
                 if let summaryFailureWarning {
                     let previousWarning = self.appState.meetingRetranscriptions[meeting.id]?.warning
@@ -7955,6 +7957,7 @@ public final class MuesliController: NSObject {
                 try deleteSavedMeetingRecording(at: savedRecordingPath)
             }
             try dictationStore.deleteMeeting(id: id)
+            purgeOrphanedVoiceData()
             if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
             cleanupOrphanedMeetingWaveformCacheFiles()
             scheduleICloudSyncAfterLocalChange()
@@ -8069,6 +8072,7 @@ public final class MuesliController: NSObject {
         }
 
         try? dictationStore.clearMeetings()
+        purgeOrphanedVoiceData()
         if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
         scheduleICloudSyncAfterLocalChange()
         clearAllCachedMeetingManualNotes()
@@ -9030,6 +9034,10 @@ public final class MuesliController: NSObject {
                 meetingSession.participantNamesProvider = { [weak self] in
                     guard let self else { return [] }
                     return await self.summaryParticipantNames(meetingID: meetingID)
+                }
+                meetingSession.meetingSpeakersRecorder = { [weak self] transcript, observations in
+                    guard let self else { return transcript }
+                    return await self.recordMeetingSpeakers(meetingID: meetingID, transcript: transcript, observations: observations)
                 }
                 meetingSession.liveTitleProvider = { [weak self] in
                     await MainActor.run {

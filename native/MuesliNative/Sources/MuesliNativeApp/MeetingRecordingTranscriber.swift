@@ -172,6 +172,9 @@ final class RecordedAudioDiarizationSession {
     static let maximumSpeakers = 128
     private let manager: DiarizerManager
     private var speakers: SpeakerManager
+    /// Per speaker and embedding dimension: duration-weighted sums of unit embeddings
+    /// (voiceprints patch). O(speakers) memory, not O(segments).
+    private var centroidAccumulators: [String: [Int: (sum: [Float], weight: Float)]] = [:]
 
     init(manager: DiarizerManager) {
         self.manager = manager
@@ -185,7 +188,34 @@ final class RecordedAudioDiarizationSession {
             let result = try withSpeakerState { model in
                 try model.performCompleteDiarization(window.samples, sampleRate: 16_000, atTime: window.start)
             }
+            accumulateCentroids(from: result.segments, start: window.start, end: window.end)
             return Self.clippedSegments(result.segments, start: window.start, end: window.end)
+        }
+    }
+
+    /// Adds each segment's unit embedding, weighted by its duration clipped to the window, so
+    /// overlapping windows are not counted twice. `clippedSegments` drops the embeddings
+    /// afterwards. Ported from upstream PR #782 (MIT).
+    func accumulateCentroids(from segments: [TimedSpeakerSegment], start: Double, end: Double) {
+        for segment in segments {
+            let lower = max(Float(start), segment.startTimeSeconds)
+            let upper = min(Float(end), segment.endTimeSeconds)
+            let duration = upper - lower
+            guard !segment.speakerId.isEmpty, lower.isFinite, upper.isFinite, duration.isFinite, duration > 0,
+                  let unit = SpeakerVoiceVector.normalized(segment.embedding) else { continue }
+            var byDimension = centroidAccumulators[segment.speakerId] ?? [:]
+            var accumulator = byDimension[unit.count] ?? ([Float](repeating: 0, count: unit.count), 0)
+            for index in unit.indices { accumulator.sum[index] += unit[index] * duration }
+            accumulator.weight += duration
+            byDimension[unit.count] = accumulator
+            centroidAccumulators[segment.speakerId] = byDimension
+        }
+    }
+
+    /// One unit centroid per speaker from the dimension that carried the most speech.
+    func speakerCentroids() -> [String: [Float]] {
+        centroidAccumulators.compactMapValues { byDimension in
+            byDimension.values.max { $0.weight < $1.weight }.flatMap { SpeakerVoiceVector.normalized($0.sum) }
         }
     }
 

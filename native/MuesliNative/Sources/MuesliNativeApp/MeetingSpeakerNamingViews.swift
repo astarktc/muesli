@@ -10,6 +10,8 @@ final class MeetingSpeakerNamingModel {
     var meetingID: Int64?
     private(set) var speakers: [MeetingSpeaker] = []
     var target: MeetingSpeakerNamingTarget?
+    /// The person whose voice "Forget voice" is asking about.
+    var forgetTarget: (personID: String, name: String, count: Int)?
     var errorMessage: String?
 
     init(controller: MuesliController) {
@@ -46,6 +48,14 @@ final class MeetingSpeakerNamingModel {
         perform { try await $0.unnameMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey) }
     }
 
+    func askToForgetVoice(of speaker: MeetingSpeaker) {
+        guard let personID = speaker.personID else { return }
+        Task {
+            let count = await controller.voiceprintCount(personID: personID)
+            forgetTarget = (personID, speaker.personName ?? speaker.label, count)
+        }
+    }
+
     func perform(_ action: @escaping (MuesliController) async throws -> Void) {
         Task {
             do {
@@ -78,6 +88,8 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
                 if let speaker, speaker.isNamed {
                     Button("Rename \(label)…") { model.name(label: label, timestamp: message.timestamp) }
                     Button("Unname \(label)") { model.unname(speaker) }
+                    Divider()
+                    Button("Forget \(speaker.personName ?? label)'s Voice…") { model.askToForgetVoice(of: speaker) }
                 } else {
                     Button("Name \(label)…") { model.name(label: label, timestamp: message.timestamp) }
                 }
@@ -107,6 +119,19 @@ struct MeetingSpeakerNamingHost: ViewModifier {
                 .sheet(item: Binding(get: { model.target }, set: { model.target = $0 })) { target in
                     MeetingSpeakerNamingSheet(target: target, model: model)
                 }
+                .confirmationDialog(
+                    "Forget \(model.forgetTarget?.name ?? "this person")'s voice?",
+                    isPresented: Binding(get: { model.forgetTarget != nil }, set: { if !$0 { model.forgetTarget = nil } }),
+                    titleVisibility: .visible
+                ) {
+                    Button("Forget Voice", role: .destructive) {
+                        guard let personID = model.forgetTarget?.personID else { return }
+                        model.forgetTarget = nil
+                        model.perform { try await $0.forgetVoice(personID: personID) }
+                    }
+                } message: {
+                    Text(MeetingSpeakerNamingHost.forgetMessage(count: model.forgetTarget?.count ?? 0))
+                }
                 .alert("Couldn't Name Speaker", isPresented: Binding(
                     get: { model.errorMessage != nil },
                     set: { if !$0 { model.errorMessage = nil } }
@@ -118,6 +143,13 @@ struct MeetingSpeakerNamingHost: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+extension MeetingSpeakerNamingHost {
+    static func forgetMessage(count: Int) -> String {
+        let voices = count == 1 ? "1 saved voice sample" : "\(count) saved voice samples"
+        return "Deletes \(voices). Names already in transcripts stay; Muesli stops recognizing this voice until you name it again."
     }
 }
 

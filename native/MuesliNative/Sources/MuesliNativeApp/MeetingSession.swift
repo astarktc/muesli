@@ -257,6 +257,9 @@ final class MeetingSession {
     var onSystemAudioHealthEpisode: ((MeetingSystemAudioHealthEvent) -> Void)?
     var manualNotesProvider: (() async -> String?)?
     var participantNamesProvider: (() async -> [String])?
+    /// Voiceprints patch: records the system channel's speakers and returns the transcript to
+    /// keep (renumbered for a resumed meeting, recognized voices named).
+    var meetingSpeakersRecorder: ((String, [MeetingSpeakerObservation]) async -> String)?
     var liveTitleProvider: (() async -> String?)?
     /// Formatted notes of the predecessor meeting when this session records a
     /// follow-up; injected into the summary prompt for action-item carry-forward.
@@ -932,10 +935,12 @@ final class MeetingSession {
         }
 
         var diarizationSegments: [TimedSpeakerSegment]?
+        var systemSpeakerCentroids: [String: [Float]] = [:]
         if let systemAudioURL {
             // Run speaker diarization on system audio (batch post-processing)
-            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL) {
-                diarizationSegments = diarizationResult
+            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudioWithCentroids(at: systemAudioURL) {
+                diarizationSegments = diarizationResult.segments
+                systemSpeakerCentroids = diarizationResult.speakerCentroids
             }
         }
 
@@ -1022,13 +1027,19 @@ final class MeetingSession {
             : .catalog(provider: finalBackend.backend, model: finalBackend.model)
         let transcriptHadFailures = micChunkHealthTracker.snapshot().failedChunkCount > 0
             || systemChunkHealthTracker.snapshot().failedChunkCount > 0
-        let rawTranscript = TranscriptFormatter.merge(
+        var rawTranscript = TranscriptFormatter.merge(
             micSegments: protectedTranscriptInputs.micSegments,
             systemSegments: protectedTranscriptInputs.systemSegments,
             diarizationSegments: protectedTranscriptInputs.diarizationSegments,
             micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
             meetingStart: meetingStart
         )
+        let speakerObservations = MeetingSpeakerCapture.observations(
+            segments: protectedTranscriptInputs.diarizationSegments ?? [], centroids: systemSpeakerCentroids
+        )
+        if let meetingSpeakersRecorder, !speakerObservations.isEmpty {
+            rawTranscript = await meetingSpeakersRecorder(rawTranscript, speakerObservations)
+        }
 
         let titleManualNotes = await manualNotesProvider?()
         let generatedTitle: String
