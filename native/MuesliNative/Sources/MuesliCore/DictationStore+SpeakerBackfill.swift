@@ -14,6 +14,18 @@ public struct SpeakerBackfillMeeting: Equatable, Sendable {
     public let timelineStart: Date
 }
 
+/// What `recordBackfillSpeakers` did with a scanned meeting.
+public enum SpeakerBackfillWrite: Equatable, Sendable {
+    /// Rows and proposals written.
+    case recorded
+    /// The transcript or the recording changed since the meeting was queued, so the voices were
+    /// aligned to lines that are no longer there: nothing written, and the meeting stays queued.
+    /// Align again against the meeting as it is now (`speakerBackfillQueue`).
+    case changed
+    /// No longer the backfill's to take (it gained rows or a name, or it is busy or gone).
+    case notQueued
+}
+
 /// One speaker of a past meeting the backfill proposes a person for, or applied.
 public struct SpeakerBackfillProposal: Identifiable, Equatable, Sendable {
     public enum Kind: Sendable {
@@ -111,15 +123,16 @@ extension DictationStore {
     /// N"), no name label yet, and no speaker rows as its transcript has them now (live voices,
     /// or done by an earlier run; rows that all went stale under another writer do not count,
     /// as for every reader: `currentSpeakerRows`). Whether the recording file still exists is
-    /// the caller's to check.
-    public func speakerBackfillQueue() throws -> [SpeakerBackfillMeeting] {
+    /// the caller's to check. With `meetingID`, that meeting as it is now, if it is queued.
+    public func speakerBackfillQueue(meetingID: Int64? = nil) throws -> [SpeakerBackfillMeeting] {
         try withChatDatabase { db in
             let rows = try Self.voiceRows("""
                 SELECT id, title, start_time, saved_recording_path, raw_transcript, source FROM meetings
                 WHERE deleted_at IS NULL AND meeting_status NOT IN ('recording', 'processing')
                   AND saved_recording_path IS NOT NULL AND TRIM(saved_recording_path) != ''
+                  \(meetingID == nil ? "" : "AND id = ?")
                 ORDER BY julianday(start_time), id
-                """, db: db) { row in
+                """, meetingID.map { [.integer($0)] } ?? [], db: db) { row in
                 (row.int(0), row.text(1) ?? "", row.text(2) ?? "", row.text(3) ?? "", row.text(4) ?? "", row.text(5) ?? "")
             }
             return try rows.compactMap { id, title, start, path, transcript, source in
@@ -146,19 +159,28 @@ extension DictationStore {
 
     /// Writes a row on channel `mix` for each voice label of the meeting's transcript ("You"
     /// only with a voice), keyed and labelled as the transcript has it, with the voice aligned
-    /// to it (`observations`, keyed by label), then proposes people for them. Renumbers
-    /// nothing and changes no transcript. A meeting that gained rows or a name since it was
-    /// queued is left alone.
+    /// to it (`observations`, keyed by label, aligned to `meeting.transcript` from
+    /// `meeting.recordingPath`), then proposes people for them. Renumbers nothing and changes no
+    /// transcript. A meeting that gained rows or a name since it was queued is left alone.
+    @discardableResult
     public func recordBackfillSpeakers(
-        meetingID: Int64, observations: [MeetingSpeakerObservation], now: Date = Date()
-    ) throws {
-        try withChatDatabase { db in
+        _ meeting: SpeakerBackfillMeeting, observations: [MeetingSpeakerObservation], now: Date = Date()
+    ) throws -> SpeakerBackfillWrite {
+        let meetingID = meeting.meetingID
+        return try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 try Self.createSpeakerTables(db: db)
                 // As every mutation does: rows that went stale are dropped first.
                 try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
-                let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
-                guard try Self.isBackfillable(meetingID: meetingID, transcript: transcript, db: db) else { return }
+                guard let transcript = try? Self.editableTranscript(meetingID: meetingID, db: db),
+                      try Self.isBackfillable(meetingID: meetingID, transcript: transcript, db: db)
+                else { return .notQueued }
+                // The voices are keyed by the labels of the transcript they were aligned to, heard
+                // in the recording that was diarized: against any other, a label could take
+                // another speaker's voice.
+                let recordingPath = try Self.voiceRows("SELECT saved_recording_path FROM meetings WHERE id = ?",
+                                                       [.integer(meetingID)], db: db) { $0.text(0) }.first ?? nil
+                guard transcript == meeting.transcript, recordingPath == meeting.recordingPath else { return .changed }
                 let lines = MeetingSpeakerRewrite.speakerLines(in: transcript)
                 let voices = Dictionary(observations.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
                 var labels: [String] = []
@@ -175,6 +197,7 @@ extension DictationStore {
                                                    lineRefs: lines.filter { $0.label == label }.map(\.ref), now: now, db: db)
                 }
                 try Self.proposeBackfill(meetingID: meetingID, now: now, db: db)
+                return .recorded
             }
         }
     }

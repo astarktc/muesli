@@ -648,8 +648,9 @@ new labels and gives names back by voice (`auto`, or `suggested` when weaker),
 matching the new voices against the old rows' named people. The backfill of past meetings
 writes one `mix` row per voice label the live transcript already has ("You",
 "Speaker N", "Local speaker N"), keyed and labelled as the transcript has it,
-with the voice of the saved recording's cluster aligned to that label's lines,
-and proposes people (`backfill` or `suggested`); only an accepted proposal
+with the voice of the saved recording's cluster aligned to that label's lines
+(written only while the transcript and recording path are still the ones it
+was aligned to, compared in the writing transaction), and proposes people (`backfill` or `suggested`); only an accepted proposal
 changes the transcript. A meeting with rows is not backfilled again, judged by
 its rows as reconciled with its transcript, so one whose rows all went stale is. Other
 writers of `raw_transcript` (Edit Transcript, Send's Replace, sync) do not
