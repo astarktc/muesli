@@ -104,25 +104,39 @@ public enum MeetingSpeakerLabels {
 /// inside a line's text is never changed.
 public enum MeetingSpeakerRewrite {
     /// Which line of a transcript a speaker line is, independent of its label: its timestamp, a
-    /// digest of everything after the label (the colon and the text), and which occurrence of
-    /// that pair it is in transcript order. Renaming rewrites only labels, so it changes none of
-    /// the three: two speakers that come to share a name keep their own lines even when both
-    /// speak in the same second, and a transcript that gains lines before them (a resumed
-    /// meeting) still finds them. A line whose text another writer changed no longer resolves.
+    /// digest of everything after the label (the colon and the text), which occurrence of that
+    /// pair it is in transcript order, and how many lines share the pair. Renaming rewrites only
+    /// labels, so it changes none of the four: two speakers that come to share a name keep their
+    /// own lines even when both speak in the same second, and a transcript that gains lines
+    /// before them (a resumed meeting) still finds them. A line whose text another writer
+    /// changed no longer resolves, and neither does any line of a pair that gained or lost a
+    /// line: once one of two identical lines is gone, which one is left cannot be told, so
+    /// neither keeps its identity (it fails closed rather than passing to the other line).
     /// Kept in our own table, never in the transcript.
     public struct LineRef: Codable, Hashable, Sendable {
         public let timestamp: String
         public let digest: String
         public let occurrence: Int
+        /// Lines in the transcript with this timestamp and digest; 1 for a unique line.
+        public let count: Int
 
-        public init(timestamp: String, digest: String, occurrence: Int) {
+        public init(timestamp: String, digest: String, occurrence: Int, count: Int = 1) {
             self.timestamp = timestamp
             self.digest = digest
             self.occurrence = occurrence
+            self.count = count
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            timestamp = try container.decode(String.self, forKey: .timestamp)
+            digest = try container.decode(String.self, forKey: .digest)
+            occurrence = try container.decode(Int.self, forKey: .occurrence)
+            count = try container.decodeIfPresent(Int.self, forKey: .count) ?? 1
         }
 
         private enum CodingKeys: String, CodingKey {
-            case timestamp = "t", digest = "d", occurrence = "n"
+            case timestamp = "t", digest = "d", occurrence = "n", count = "c"
         }
     }
 
@@ -161,9 +175,8 @@ public enum MeetingSpeakerRewrite {
     public static func linesByMessage(in transcript: String) -> [Int: LineRef] {
         var lines: [Int: LineRef] = [:]
         var message = 0
-        var refs = Occurrences()
-        for line in transcript.split(separator: "\n", omittingEmptySubsequences: false) {
-            let ref = prefix(of: line).map { refs.ref(line, $0) }
+        for (line, prefixed) in identified(transcript) {
+            let ref = prefixed?.ref
             if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             lines[message] = ref
             message += 1
@@ -186,10 +199,8 @@ public enum MeetingSpeakerRewrite {
         to newLabel: String
     ) -> (transcript: String, rewritten: [LineRef]) {
         var rewritten: [LineRef] = []
-        var refs = Occurrences()
-        let rewrittenLines = transcript.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-            guard let prefix = prefix(of: line) else { return String(line) }
-            let ref = refs.ref(line, prefix)
+        let rewrittenLines = identified(transcript).map { line, prefixed -> String in
+            guard let (prefix, ref) = prefixed else { return String(line) }
             guard line[prefix.label] == label, lines?.contains(ref) ?? true else { return String(line) }
             rewritten.append(ref)
             return String(line[..<prefix.label.lowerBound]) + newLabel + String(line[prefix.label.upperBound...])
@@ -199,26 +210,32 @@ public enum MeetingSpeakerRewrite {
 
     /// Every line with a `[<timestamp>] <label>:` prefix, whatever its label.
     static func prefixedLines(in transcript: String) -> [(ref: LineRef, label: String)] {
-        var refs = Occurrences()
-        return transcript.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
-            guard let prefix = prefix(of: line) else { return nil }
-            return (refs.ref(line, prefix), String(line[prefix.label]))
+        identified(transcript).compactMap { line, prefixed in
+            prefixed.map { ($0.ref, String(line[$0.prefix.label])) }
         }
     }
 
-    /// Numbers the lines with one timestamp and text in transcript order.
-    private struct Occurrences {
-        private var seen: [String: Int] = [:]
+    private typealias Prefix = (timestamp: Range<Substring.Index>, label: Range<Substring.Index>)
 
-        mutating func ref(
-            _ line: Substring, _ prefix: (timestamp: Range<Substring.Index>, label: Range<Substring.Index>)
-        ) -> LineRef {
-            let timestamp = String(line[prefix.timestamp])
-            let digest = MeetingSpeakerRewrite.digest(line[prefix.label.upperBound...])
-            let key = timestamp + "|" + digest
-            let occurrence = seen[key, default: 0]
-            seen[key] = occurrence + 1
-            return LineRef(timestamp: timestamp, digest: digest, occurrence: occurrence)
+    /// Every line of the transcript, with its prefix and `LineRef` when it has a
+    /// `[<timestamp>] <label>:` prefix: lines with one timestamp and text are numbered in
+    /// transcript order and counted.
+    private static func identified(_ transcript: String) -> [(line: Substring, prefixed: (prefix: Prefix, ref: LineRef)?)] {
+        let lines = transcript.split(separator: "\n", omittingEmptySubsequences: false)
+        let keyed = lines.map { line -> (prefix: Prefix, timestamp: String, digest: String)? in
+            guard let prefix = prefix(of: line) else { return nil }
+            return (prefix, String(line[prefix.timestamp]), digest(line[prefix.label.upperBound...]))
+        }
+        var counts: [String: Int] = [:]
+        for case let key? in keyed { counts[key.timestamp + "|" + key.digest, default: 0] += 1 }
+        var seen: [String: Int] = [:]
+        return zip(lines, keyed).map { line, key in
+            guard let key else { return (line, nil) }
+            let pair = key.timestamp + "|" + key.digest
+            let occurrence = seen[pair, default: 0]
+            seen[pair] = occurrence + 1
+            let ref = LineRef(timestamp: key.timestamp, digest: key.digest, occurrence: occurrence, count: counts[pair] ?? 1)
+            return (line, (key.prefix, ref))
         }
     }
 
@@ -234,7 +251,7 @@ public enum MeetingSpeakerRewrite {
     }
 
     /// `[<timestamp>] <label>:` at the start of a line (after optional indentation).
-    private static func prefix(of line: Substring) -> (timestamp: Range<Substring.Index>, label: Range<Substring.Index>)? {
+    private static func prefix(of line: Substring) -> Prefix? {
         guard let open = line.firstIndex(where: { $0 != " " && $0 != "\t" }), line[open] == "[",
               let close = line[open...].firstIndex(of: "]") else { return nil }
         var labelStart = line.index(after: close)
