@@ -360,6 +360,7 @@ case "${shard}" in
       MicTurnNormalizerTests
       SystemTurnNormalizerTests
       SpeakerAttributionTests
+      MeetingSpeakerNamingTests
       MeetingSummaryBackendTests
       MeetingResummarizationPolicyTests
       MeetingTemplateResolutionTests

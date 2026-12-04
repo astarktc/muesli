@@ -1,0 +1,428 @@
+import Foundation
+import SQLite3
+
+/// One diarized voice of a meeting: a row of `muesli_meeting_speakers`, our own table (not
+/// upstream's; created lazily by this file, never by `migrateIfNeeded`, with no foreign keys).
+public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
+    /// How the row's person came to be. Only `manual` and `confirmed` count as Alex's word.
+    public enum Assignment: String, Sendable {
+        /// Named by hand.
+        case manual
+        /// Named automatically by a voice match, not yet confirmed.
+        case auto
+        /// An automatic or suggested match Alex confirmed.
+        case confirmed
+        /// A weaker voice match offered for confirmation; the transcript keeps the label.
+        case suggested
+        /// A match Alex undid or rejected; `personID` is the person to not offer again.
+        case rejected
+    }
+
+    public let meetingID: Int64
+    /// The label at diarization time ("Speaker 2", "Local speaker 1"); never changes.
+    public let speakerKey: String
+    /// The label the transcript uses now: the key, or a name.
+    public let label: String
+    /// `system` (the call's audio) or `mic` (in-room microphone speakers).
+    public let channel: String
+    public let speechSeconds: Double
+    /// The person, resolved through active People merges.
+    public let personID: String?
+    public let personName: String?
+    public let assignment: Assignment?
+    /// Cosine similarity of the voice match behind an `auto`, `suggested` or `confirmed` row.
+    public let score: Double?
+    /// Timestamps of this speaker's lines, so that two speakers given one name stay apart.
+    public let lineTimes: [String]
+    public let hasVoice: Bool
+
+    public var id: String { speakerKey }
+    /// The transcript shows this row's person.
+    public var isNamed: Bool { assignment == .manual || assignment == .auto || assignment == .confirmed }
+}
+
+/// Who a speaker is being named as.
+public enum MeetingSpeakerPerson: Equatable, Sendable {
+    case existing(personID: String)
+    /// A new person, created through the People model's own participant path.
+    case new(displayName: String)
+}
+
+public enum MeetingSpeakerNamingError: Error, LocalizedError, Equatable {
+    case meetingBusy
+    case invalidName
+    case speakerNotFound
+    case personNotFound
+    case ambiguousSpeaker
+
+    public var errorDescription: String? {
+        switch self {
+        case .meetingBusy: return "This meeting is still being recorded or processed. Name its speakers once it finishes."
+        case .invalidName: return "Use a name of up to four words and 32 characters, without digits or colons."
+        case .speakerNotFound: return "That speaker is no longer in the transcript."
+        case .personNotFound: return "That person no longer exists."
+        case .ambiguousSpeaker: return "Several speakers share this name. Unname them from the Speakers list instead."
+        }
+    }
+}
+
+/// Speaker names (our voiceprints patch). Naming rewrites the label of the speaker's
+/// transcript lines in `meetings.raw_transcript` and records the speaker → person link in
+/// `muesli_meeting_speakers`. Person ids are `meeting_people.id` as written; reads resolve
+/// them through active `meeting_people_merges`, so a merge and its undo need no rewrite here.
+extension DictationStore {
+    static let meetingSpeakersTable = "muesli_meeting_speakers"
+    /// The WeSpeaker v2 model FluidAudio's `DiarizerManager` embeds speakers with (256-d).
+    public static let speakerEmbedder = "fluidaudio/speaker-diarization-coreml/wespeaker_v2"
+
+    // MARK: - Reads
+
+    /// The meeting's speakers in key order; empty when the table does not exist yet.
+    public func meetingSpeakers(meetingID: Int64) throws -> [MeetingSpeaker] {
+        try withChatDatabase { db in try Self.speakerRows(meetingID: meetingID, db: db) }
+    }
+
+    /// The meeting's people (not removed), one entry per person, for the naming picker.
+    public func meetingSpeakerPeople(meetingID: Int64) throws -> [MeetingParticipantDraft] {
+        try withChatDatabase { db in
+            let rows = try Self.voiceRows("""
+                SELECT p.person_id, COALESCE(person.display_name, p.display_name), p.email_address
+                FROM meeting_participants p LEFT JOIN meeting_people person ON person.id = p.person_id
+                WHERE p.meeting_id = ? AND p.is_suppressed = 0 AND p.person_id IS NOT NULL
+                ORDER BY p.insertion_order, p.participant_identifier
+                """, [.integer(meetingID)], db: db) { ($0.text(0) ?? "", $0.text(1) ?? "", $0.text(2)) }
+            var seen = Set<String>()
+            return rows.compactMap { id, name, email in
+                guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+                return MeetingParticipantDraft(participantIdentifier: id, displayName: name, emailAddress: email, personID: id)
+            }
+        }
+    }
+
+    // MARK: - Naming
+
+    /// Adds the person as a manual participant of the meeting through upstream's participant
+    /// path (`attachMeetingParticipant` → `upsertMeetingParticipants`) unless they already
+    /// attend, creating a new person first when asked. Returns the person id.
+    public func addMeetingSpeakerPerson(meetingID: Int64, _ person: MeetingSpeakerPerson) throws -> String {
+        switch person {
+        case .new(let displayName):
+            let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw MeetingSpeakerNamingError.invalidName }
+            let identifier = "manual:\(UUID().uuidString)"
+            try attachMeetingParticipant(
+                meetingID: meetingID,
+                participant: MeetingParticipantDraft(participantIdentifier: identifier, displayName: name)
+            )
+            let created = try withChatDatabase { db in
+                try Self.voiceRows(
+                    "SELECT person_id FROM meeting_participants WHERE meeting_id = ? AND participant_identifier = ?",
+                    [.integer(meetingID), .text(identifier)], db: db
+                ) { $0.text(0) }.first ?? nil
+            }
+            guard let created else { throw MeetingSpeakerNamingError.personNotFound }
+            return created
+        case .existing(let requested):
+            let (personID, name, attends) = try withChatDatabase { db -> (String, String?, Bool) in
+                let personID = try Self.resolvedPersonID(requested, db: db)
+                let name = try Self.voiceRows("SELECT display_name FROM meeting_people WHERE id = ?",
+                                              [.text(personID)], db: db) { $0.text(0) }.first ?? nil
+                let attends = try !Self.voiceRows("""
+                    SELECT 1 FROM meeting_participants WHERE meeting_id = ? AND person_id = ? AND is_suppressed = 0 LIMIT 1
+                    """, [.integer(meetingID), .text(personID)], db: db) { _ in true }.isEmpty
+                return (personID, name, attends)
+            }
+            guard let name else { throw MeetingSpeakerNamingError.personNotFound }
+            if !attends {
+                try attachMeetingParticipant(
+                    meetingID: meetingID,
+                    participant: MeetingParticipantDraft(participantIdentifier: personID, displayName: name, personID: personID)
+                )
+            }
+            return personID
+        }
+    }
+
+    /// Names the speaker whose lines carry `label` (at `timestamp`, when several speakers share
+    /// it) as `personID`, shown as `nameLabel`: one transaction rewrites the speaker's line
+    /// prefixes in the transcript and records the link as a manual assignment.
+    public func nameMeetingSpeaker(
+        meetingID: Int64,
+        label: String,
+        at timestamp: String? = nil,
+        personID: String,
+        nameLabel: String,
+        now: Date = Date()
+    ) throws {
+        guard MeetingSpeakerLabels.isNameLabel(nameLabel) else { throw MeetingSpeakerNamingError.invalidName }
+        try withChatDatabase { db in
+            try Self.voiceTransaction(db: db) {
+                try Self.createSpeakerTables(db: db)
+                guard try !Self.voiceRows("SELECT 1 FROM meeting_people WHERE id = ?", [.text(personID)], db: db) { _ in true }.isEmpty
+                else { throw MeetingSpeakerNamingError.personNotFound }
+                let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
+                let speaker = try Self.speakerForLabel(label, at: timestamp, meetingID: meetingID, transcript: transcript, db: db)
+                let lineTimes = try relabel(speaker, to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
+                try Self.upsertSpeaker(
+                    meetingID: meetingID, key: speaker.key, label: nameLabel, channel: speaker.channel,
+                    personID: personID, assignment: .manual, score: nil, lineTimes: lineTimes, now: now, db: db
+                )
+            }
+        }
+    }
+
+    /// Gives the speaker its diarization label back. An automatic or suggested match becomes
+    /// `rejected`, so it is not offered again; a manual or confirmed name is simply removed.
+    public func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
+        try withChatDatabase { db in
+            try Self.voiceTransaction(db: db) {
+                guard try Self.speakerTableExists(db: db),
+                      let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey })
+                else { throw MeetingSpeakerNamingError.speakerNotFound }
+                let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
+                let speaker = ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
+                let lineTimes = try relabel(speaker, to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
+                let wasMatch = row.assignment == .auto || row.assignment == .suggested
+                try Self.upsertSpeaker(
+                    meetingID: meetingID, key: row.speakerKey, label: row.speakerKey, channel: row.channel,
+                    personID: wasMatch ? row.personID : nil, assignment: wasMatch ? .rejected : nil,
+                    score: wasMatch ? row.score : nil, lineTimes: lineTimes, now: now, db: db
+                )
+            }
+        }
+    }
+
+    // MARK: - Internals
+
+    struct ResolvedSpeaker {
+        var key: String
+        var label: String
+        var channel: String
+        var lineTimes: [String]
+    }
+
+    /// The row whose lines carry `label`, or a new speaker for a diarized label with no row.
+    private static func speakerForLabel(
+        _ label: String, at timestamp: String?, meetingID: Int64, transcript: String, db: OpaquePointer?
+    ) throws -> ResolvedSpeaker {
+        let rows = try speakerRows(meetingID: meetingID, db: db)
+        let sharing = rows.filter { $0.label == label }
+        if sharing.count == 1, let row = sharing.first {
+            return ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
+        }
+        if sharing.count > 1 {
+            guard let timestamp, let row = sharing.first(where: { $0.lineTimes.contains(timestamp) })
+            else { throw MeetingSpeakerNamingError.ambiguousSpeaker }
+            return ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
+        }
+        guard MeetingSpeakerLabels.isDiarizedLabel(label),
+              !MeetingSpeakerRewrite.timestamps(of: label, in: transcript).isEmpty
+        else { throw MeetingSpeakerNamingError.speakerNotFound }
+        let channel = rows.first(where: { $0.speakerKey == label })?.channel
+            ?? (label.lowercased().hasPrefix("local speaker") ? "mic" : "system")
+        return ResolvedSpeaker(key: label, label: label, channel: channel, lineTimes: [])
+    }
+
+    /// Rewrites the speaker's line prefixes from its current label to `newLabel` and writes the
+    /// transcript back. While another speaker of the meeting shares the current label, only the
+    /// speaker's own lines (`lineTimes`) change. Returns the speaker's line times afterwards.
+    private func relabel(
+        _ speaker: ResolvedSpeaker, to newLabel: String, meetingID: Int64, transcript: String, db: OpaquePointer?
+    ) throws -> [String] {
+        let others = try Self.speakerRows(meetingID: meetingID, db: db)
+            .filter { $0.speakerKey != speaker.key && $0.label == speaker.label }
+        if !others.isEmpty, speaker.lineTimes.isEmpty { throw MeetingSpeakerNamingError.ambiguousSpeaker }
+        let only = speaker.lineTimes.isEmpty ? nil : Set(speaker.lineTimes)
+        let result = MeetingSpeakerRewrite.rewrite(transcript, label: speaker.label, to: newLabel, onlyAt: only)
+        if result.transcript != transcript {
+            try writeTranscript(result.transcript, meetingID: meetingID, db: db)
+        }
+        var seen = Set<String>()
+        let times = (result.rewritten.isEmpty ? speaker.lineTimes : result.rewritten).filter { seen.insert($0).inserted }
+        return times
+    }
+
+    /// The transcript of a meeting that is neither deleted nor still recording or processing.
+    private static func editableTranscript(meetingID: Int64, db: OpaquePointer?) throws -> String {
+        guard let meeting = try voiceRows(
+            "SELECT raw_transcript, meeting_status FROM meetings WHERE id = ? AND deleted_at IS NULL",
+            [.integer(meetingID)], db: db, map: { ($0.text(0) ?? "", $0.text(1) ?? "") }
+        ).first else { throw DictationStoreError.meetingNotFound(id: meetingID) }
+        guard meeting.1 != MeetingStatus.recording.rawValue, meeting.1 != MeetingStatus.processing.rawValue
+        else { throw MeetingSpeakerNamingError.meetingBusy }
+        return meeting.0
+    }
+
+    /// The same columns `updateMeetingTranscript` writes, through the search index's write step.
+    private func writeTranscript(_ transcript: String, meetingID: Int64, db: OpaquePointer?) throws {
+        let notes = try Self.voiceRows("SELECT manual_notes FROM meetings WHERE id = ?", [.integer(meetingID)], db: db) {
+            $0.text(0) ?? ""
+        }.first ?? ""
+        try Self.voiceExecute(
+            "UPDATE meetings SET raw_transcript = ?, word_count = ?, updated_at = ?, sync_dirty = 1 WHERE id = ? AND deleted_at IS NULL",
+            [.text(transcript), .integer(Int64(Self.countWords(in: transcript) + Self.countWords(in: notes))),
+             .real(Date().timeIntervalSince1970), .integer(meetingID)],
+            db: db
+        )
+    }
+
+    static func createSpeakerTables(db: OpaquePointer?) throws {
+        try voiceExecute("""
+            CREATE TABLE IF NOT EXISTS \(meetingSpeakersTable) (
+                meeting_id INTEGER NOT NULL,
+                speaker_key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                embedding BLOB,
+                speech_seconds REAL NOT NULL,
+                person_id TEXT,
+                assigned_by TEXT,
+                score REAL,
+                embedder TEXT NOT NULL,
+                line_times TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (meeting_id, speaker_key)
+            )
+            """, db: db)
+    }
+
+    static func speakerTableExists(db: OpaquePointer?) throws -> Bool {
+        try !voiceRows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                       [.text(meetingSpeakersTable)], db: db) { _ in true }.isEmpty
+    }
+
+    static func speakerRows(meetingID: Int64, db: OpaquePointer?) throws -> [MeetingSpeaker] {
+        guard try speakerTableExists(db: db) else { return [] }
+        let rows = try voiceRows("""
+            SELECT speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, line_times,
+                   embedding IS NOT NULL
+            FROM \(meetingSpeakersTable) WHERE meeting_id = ?
+            """, [.integer(meetingID)], db: db) { row in
+            (key: row.text(0) ?? "", label: row.text(1) ?? "", channel: row.text(2) ?? "", seconds: row.double(3),
+             person: row.text(4), assignment: row.text(5).flatMap(MeetingSpeaker.Assignment.init(rawValue:)),
+             score: row.optionalDouble(6), lineTimes: row.text(7) ?? "[]", hasVoice: row.int(8) != 0)
+        }
+        var speakers: [MeetingSpeaker] = []
+        for row in rows {
+            let person = try row.person.map { try resolvedPersonID($0, db: db) }
+            let name = try person.flatMap { id in
+                try voiceRows("SELECT display_name FROM meeting_people WHERE id = ?", [.text(id)], db: db) { $0.text(0) }.first ?? nil
+            }
+            let lineTimes = (try? JSONDecoder().decode([String].self, from: Data(row.lineTimes.utf8))) ?? []
+            speakers.append(MeetingSpeaker(
+                meetingID: meetingID, speakerKey: row.key, label: row.label, channel: row.channel,
+                speechSeconds: row.seconds, personID: person, personName: name, assignment: row.assignment,
+                score: row.score, lineTimes: lineTimes, hasVoice: row.hasVoice
+            ))
+        }
+        return speakers.sorted { speakerOrder($0.speakerKey) < speakerOrder($1.speakerKey) }
+    }
+
+    private static func speakerOrder(_ key: String) -> (Int, Int, String) {
+        let number = Int(key.split(separator: " ").last ?? "") ?? .max
+        return (key.lowercased().hasPrefix("local") ? 1 : 0, number, key)
+    }
+
+    /// Writes the row's naming columns, keeping its voice (embedding, speech, embedder) when it exists.
+    static func upsertSpeaker(
+        meetingID: Int64, key: String, label: String, channel: String, personID: String?,
+        assignment: MeetingSpeaker.Assignment?, score: Double?, lineTimes: [String], now: Date, db: OpaquePointer?
+    ) throws {
+        let times = String(decoding: try JSONEncoder().encode(lineTimes), as: UTF8.self)
+        try voiceExecute("""
+            INSERT INTO \(meetingSpeakersTable)
+                (meeting_id, speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, embedder, line_times, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(meeting_id, speaker_key) DO UPDATE SET
+                label = excluded.label, person_id = excluded.person_id, assigned_by = excluded.assigned_by,
+                score = excluded.score, line_times = excluded.line_times, updated_at = excluded.updated_at
+            """, [.integer(meetingID), .text(key), .text(label), .text(channel), personID.map(VoiceValue.text) ?? .null,
+                  assignment.map { .text($0.rawValue) } ?? .null, score.map(VoiceValue.real) ?? .null,
+                  .text(speakerEmbedder), .text(times), .real(now.timeIntervalSince1970)], db: db)
+    }
+
+    /// Follows active merges from a person id to the person that now owns it.
+    static func resolvedPersonID(_ personID: String, db: OpaquePointer?) throws -> String {
+        var current = personID
+        var seen: Set<String> = [current]
+        while let target = try voiceRows("""
+            SELECT target_id FROM meeting_people_merges WHERE source_id = ? AND undone = 0 ORDER BY rowid DESC LIMIT 1
+            """, [.text(current)], db: db, map: { $0.text(0) }).first ?? nil, seen.insert(target).inserted {
+            current = target
+        }
+        return current
+    }
+
+    // MARK: - SQLite helpers (blob-capable)
+
+    enum VoiceValue {
+        case text(String), integer(Int64), real(Double), blob(Data), null
+    }
+
+    struct VoiceRow {
+        let statement: OpaquePointer?
+        func text(_ index: Int32) -> String? {
+            guard sqlite3_column_type(statement, index) != SQLITE_NULL,
+                  let text = sqlite3_column_text(statement, index) else { return nil }
+            return String(cString: text)
+        }
+        func double(_ index: Int32) -> Double { sqlite3_column_double(statement, index) }
+        func optionalDouble(_ index: Int32) -> Double? {
+            sqlite3_column_type(statement, index) == SQLITE_NULL ? nil : sqlite3_column_double(statement, index)
+        }
+        func int(_ index: Int32) -> Int64 { sqlite3_column_int64(statement, index) }
+        func blob(_ index: Int32) -> Data? {
+            guard sqlite3_column_type(statement, index) != SQLITE_NULL,
+                  let bytes = sqlite3_column_blob(statement, index) else { return nil }
+            return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, index)))
+        }
+    }
+
+    static func voiceRows<T>(
+        _ sql: String, _ values: [VoiceValue] = [], db: OpaquePointer?, map: (VoiceRow) throws -> T
+    ) throws -> [T] {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw voiceError(db) }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            switch value {
+            case .text(let text): sqlite3_bind_text(statement, index, text, -1, transient)
+            case .integer(let integer): sqlite3_bind_int64(statement, index, integer)
+            case .real(let real): sqlite3_bind_double(statement, index, real)
+            case .blob(let data):
+                _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32(data.count), transient) }
+            case .null: sqlite3_bind_null(statement, index)
+            }
+        }
+        var result: [T] = []
+        while true {
+            let status = try GlobalSearchIndex.stepSourceWrite(statement)
+            if status == SQLITE_DONE { return result }
+            guard status == SQLITE_ROW else { throw voiceError(db) }
+            result.append(try map(VoiceRow(statement: statement)))
+        }
+    }
+
+    static func voiceExecute(_ sql: String, _ values: [VoiceValue] = [], db: OpaquePointer?) throws {
+        _ = try voiceRows(sql, values, db: db) { _ in () }
+    }
+
+    static func voiceTransaction<T>(db: OpaquePointer?, _ operation: () throws -> T) throws -> T {
+        try voiceExecute("BEGIN IMMEDIATE", db: db)
+        do {
+            let result = try operation()
+            try voiceExecute("COMMIT", db: db)
+            return result
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    private static func voiceError(_ db: OpaquePointer?) -> NSError {
+        NSError(domain: "MuesliDB", code: Int(sqlite3_extended_errcode(db)),
+                userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
+    }
+}
