@@ -44,6 +44,18 @@ final class MeetingSpeakerNamingModel {
         target = MeetingSpeakerNamingTarget(meetingID: meetingID, label: label, timestamp: timestamp)
     }
 
+    /// Confirms an automatic name, or accepts a suggestion under the person's name label (the
+    /// naming sheet opens when the name makes no label).
+    func confirm(_ speaker: MeetingSpeaker) {
+        let label = speaker.assignment == .auto ? speaker.label
+            : speaker.personName.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:))
+        guard let label else {
+            name(label: speaker.label, timestamp: speaker.lineTimes.first)
+            return
+        }
+        perform { try await $0.confirmMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, nameLabel: label) }
+    }
+
     func unname(_ speaker: MeetingSpeaker) {
         perform { try await $0.unnameMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey) }
     }
@@ -85,13 +97,30 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
         if let model, isEnabled, let label = message.speaker, model.canName(label: label) {
             let speaker = model.speaker(forLabel: label, timestamp: message.timestamp)
             content.contextMenu {
-                if let speaker, speaker.isNamed {
+                if let speaker, speaker.assignment == .auto {
+                    Button("Confirm \(label)") { model.confirm(speaker) }
+                    Button("Undo Auto Name") { model.unname(speaker) }
+                    Divider()
+                    Button("Rename \(label)…") { model.name(label: label, timestamp: message.timestamp) }
+                } else if let speaker, speaker.isNamed {
                     Button("Rename \(label)…") { model.name(label: label, timestamp: message.timestamp) }
                     Button("Unname \(label)") { model.unname(speaker) }
                     Divider()
                     Button("Forget \(speaker.personName ?? label)'s Voice…") { model.askToForgetVoice(of: speaker) }
                 } else {
+                    if let speaker, speaker.assignment == .suggested, let person = speaker.personName {
+                        Button("This Is \(person)") { model.confirm(speaker) }
+                        Button("Not \(person)") { model.unname(speaker) }
+                        Divider()
+                    }
                     Button("Name \(label)…") { model.name(label: label, timestamp: message.timestamp) }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if speaker?.assignment == .auto {
+                    MeetingSpeakerAutoBadge()
+                        .padding(4)
+                        .help("Named automatically from the voice. Right-click to confirm or undo.")
                 }
             }
         } else {
@@ -309,5 +338,130 @@ struct MeetingSpeakerNamingSheet: View {
             )
         }
         dismiss()
+    }
+}
+
+/// Marks a speaker named automatically from their voice, until confirmed.
+struct MeetingSpeakerAutoBadge: View {
+    var body: some View {
+        Text("auto")
+            .font(MuesliTheme.font(size: 9, weight: .semibold))
+            .foregroundStyle(MuesliTheme.accent)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(MuesliTheme.accent.opacity(0.15))
+            .clipShape(Capsule())
+    }
+}
+
+/// The meeting's speakers, beside the transcript's copy button: talk time, automatic names
+/// with Confirm and Undo, suggestions with Accept and Reject, and names with Unname and
+/// Forget Voice. Hidden for a meeting without recorded speakers.
+struct MeetingSpeakersButton: View {
+    let meetingID: Int64
+    let isEnabled: Bool
+    @State private var model: MeetingSpeakerNamingModel
+    @State private var isPresented = false
+
+    init(meetingID: Int64, controller: MuesliController, isEnabled: Bool) {
+        self.meetingID = meetingID
+        self.isEnabled = isEnabled
+        _model = State(initialValue: MeetingSpeakerNamingModel(controller: controller))
+    }
+
+    private var pending: Int {
+        model.speakers.filter { $0.assignment == .auto || $0.assignment == .suggested }.count
+    }
+
+    var body: some View {
+        Group {
+            if !model.speakers.isEmpty, isEnabled {
+                Button { isPresented.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.wave.2")
+                        Text(model.speakers.count == 1 ? "1 speaker" : "\(model.speakers.count) speakers")
+                        if pending > 0 {
+                            Text("\(pending) to review")
+                                .foregroundStyle(MuesliTheme.accent)
+                        }
+                    }
+                    .font(MuesliTheme.font(size: 12, weight: .medium))
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .padding(.horizontal, MuesliTheme.spacing12)
+                    .padding(.vertical, 7)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $isPresented, arrowEdge: .bottom) { list }
+            }
+        }
+        .modifier(MeetingSpeakerNamingHost(model: model, meetingID: meetingID))
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            Text("Speakers").font(MuesliTheme.title3())
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                    ForEach(model.speakers) { speaker in row(speaker) }
+                }
+            }
+        }
+        .padding(MuesliTheme.spacing16)
+        .frame(width: 380, height: 260)
+    }
+
+    private func row(_ speaker: MeetingSpeaker) -> some View {
+        HStack(spacing: MuesliTheme.spacing8) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(speaker.label).font(MuesliTheme.callout())
+                    if speaker.assignment == .auto { MeetingSpeakerAutoBadge() }
+                }
+                Text(detail(speaker))
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+            }
+            Spacer()
+            switch speaker.assignment {
+            case .auto:
+                Button("Confirm") { model.confirm(speaker) }
+                Button("Undo") { model.unname(speaker) }
+            case .suggested:
+                Button("Accept") { model.confirm(speaker) }
+                Button("Reject") { model.unname(speaker) }
+            case .manual, .confirmed:
+                Menu("Named") {
+                    Button("Rename…") { isPresented = false; model.name(label: speaker.label, timestamp: speaker.lineTimes.first) }
+                    Button("Unname") { model.unname(speaker) }
+                    Divider()
+                    Button("Forget \(speaker.personName ?? speaker.label)'s Voice…") { model.askToForgetVoice(of: speaker) }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            case .rejected, nil:
+                Button("Name…") { isPresented = false; model.name(label: speaker.label, timestamp: speaker.lineTimes.first) }
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func detail(_ speaker: MeetingSpeaker) -> String {
+        var parts = [speaker.speakerKey == speaker.label ? nil : speaker.speakerKey,
+                     Self.talkTime(speaker.speechSeconds)].compactMap { $0 }
+        if speaker.assignment == .suggested, let person = speaker.personName {
+            parts.append("sounds like \(person)")
+        }
+        if let score = speaker.score, speaker.assignment == .auto || speaker.assignment == .suggested {
+            parts.append(String(format: "match %.2f", score))
+        }
+        if !speaker.hasVoice { parts.append("too little speech for a voice") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func talkTime(_ seconds: Double) -> String? {
+        guard seconds > 0 else { return nil }
+        let minutes = Int(seconds) / 60
+        return minutes > 0 ? "\(minutes) min \(Int(seconds) % 60) s" : "\(Int(seconds)) s"
     }
 }

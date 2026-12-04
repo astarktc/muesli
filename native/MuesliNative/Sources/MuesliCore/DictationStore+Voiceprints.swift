@@ -204,6 +204,11 @@ extension DictationStore {
     /// to save. A resumed meeting's new speakers are numbered on from the ones it already has
     /// ("Speaker 3" rather than a second "Speaker 1"), in the transcript and in the rows alike.
     /// Only speakers with lines in the transcript get a row.
+    ///
+    /// Each voice is then matched against the enrolled people: the meeting's calendar people
+    /// when it has any, else everyone (`SpeakerVoiceprintMatcher`). A confident match names the
+    /// speaker in the transcript as `auto`; a weaker one is stored as `suggested` and changes
+    /// nothing. Neither becomes an exemplar until Alex confirms it.
     public func recordMeetingSpeakers(
         meetingID: Int64,
         transcript: String,
@@ -224,6 +229,7 @@ extension DictationStore {
                 if offset > 0, channel == "system" {
                     (transcript, observations) = Self.renumbered(transcript, observations, by: offset)
                 }
+                var recorded: [(MeetingSpeakerObservation, [String])] = []
                 for observation in observations {
                     var seen = Set<String>()
                     let lineTimes = MeetingSpeakerRewrite.timestamps(of: observation.key, in: transcript)
@@ -232,8 +238,35 @@ extension DictationStore {
                     try Self.insertObservedSpeaker(
                         observation, meetingID: meetingID, channel: channel, lineTimes: lineTimes, now: now, db: db
                     )
+                    recorded.append((observation, lineTimes))
                 }
-                return transcript
+                return try recognize(recorded, meetingID: meetingID, channel: channel, transcript: transcript, now: now, db: db)
+            }
+        }
+    }
+
+    /// Confirms an automatic or suggested match: the speaker keeps (or, for a suggestion, takes)
+    /// the person's name as `nameLabel`, and its voice becomes an exemplar of the person.
+    public func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String, now: Date = Date()) throws {
+        guard MeetingSpeakerLabels.isNameLabel(nameLabel) else { throw MeetingSpeakerNamingError.invalidName }
+        try withChatDatabase { db in
+            try Self.voiceTransaction(db: db) {
+                guard try Self.speakerTableExists(db: db),
+                      let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
+                      row.assignment == .auto || row.assignment == .suggested, let personID = row.personID
+                else { throw MeetingSpeakerNamingError.speakerNotFound }
+                let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
+                var lineTimes = row.lineTimes
+                if row.label != nameLabel {
+                    let speaker = ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
+                    lineTimes = try relabel(speaker, to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
+                }
+                try Self.upsertSpeaker(
+                    meetingID: meetingID, key: row.speakerKey, label: nameLabel, channel: row.channel, personID: personID,
+                    assignment: .confirmed, score: row.score, lineTimes: lineTimes, now: now, db: db
+                )
+                try Self.storeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, personID: personID,
+                                       isManual: false, now: now, db: db)
             }
         }
     }
@@ -295,6 +328,54 @@ extension DictationStore {
             }
             return removed
         }
+    }
+
+    // MARK: - Recognition
+
+    /// Matches each recorded voice and applies the decisions to the rows and the transcript.
+    private func recognize(
+        _ recorded: [(MeetingSpeakerObservation, [String])], meetingID: Int64, channel: String,
+        transcript: String, now: Date, db: OpaquePointer?
+    ) throws -> String {
+        let exemplars = try Self.exemplarRows(db: db)
+        guard !exemplars.isEmpty else { return transcript }
+        let attendees = Set(try Self.voiceRows("""
+            SELECT DISTINCT person_id FROM meeting_participants
+            WHERE meeting_id = ? AND is_suppressed = 0 AND source = 'calendar' AND person_id IS NOT NULL
+            """, [.integer(meetingID)], db: db) { $0.text(0) }.compactMap { $0 }.map { try Self.resolvedPersonID($0, db: db) })
+        let field: SpeakerVoiceprintMatcher.Field = attendees.isEmpty ? .everyone : .attendees
+        let people = Dictionary(grouping: exemplars, by: \.personID)
+            .filter { field == .everyone || attendees.contains($0.key) }
+            .map { SpeakerVoiceprintMatcher.Person(personID: $0.key, exemplars: $0.value.map(\.embedding)) }
+        var transcript = transcript
+        for (observation, lineTimes) in recorded {
+            guard let centroid = observation.centroid.flatMap(SpeakerVoiceVector.normalized),
+                  observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds,
+                  let decision = SpeakerVoiceprintMatcher.decide(centroid: centroid, people: people, field: field)
+            else { continue }
+            switch decision {
+            case .auto(let personID, let score):
+                let name = try Self.voiceRows("SELECT display_name FROM meeting_people WHERE id = ?", [.text(personID)], db: db) {
+                    $0.text(0)
+                }.first ?? nil
+                if let label = name.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:)) {
+                    transcript = MeetingSpeakerRewrite.rewrite(transcript, label: observation.key, to: label, onlyAt: Set(lineTimes)).transcript
+                    try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: label, channel: channel,
+                                           personID: personID, assignment: .auto, score: Double(score),
+                                           lineTimes: lineTimes, now: now, db: db)
+                } else {
+                    // No usable label for the name: offer it instead.
+                    try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: observation.key, channel: channel,
+                                           personID: personID, assignment: .suggested, score: Double(score),
+                                           lineTimes: lineTimes, now: now, db: db)
+                }
+            case .suggestion(let personID, let score):
+                try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: observation.key, channel: channel,
+                                       personID: personID, assignment: .suggested, score: Double(score),
+                                       lineTimes: lineTimes, now: now, db: db)
+            }
+        }
+        return transcript
     }
 
     // MARK: - Exemplars
