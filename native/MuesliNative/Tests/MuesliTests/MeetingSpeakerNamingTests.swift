@@ -105,21 +105,6 @@ struct MeetingSpeakerNamingTests {
         #expect(unnamed.personID == nil && unnamed.assignment == nil && unnamed.label == "Speaker 1")
     }
 
-    @Test("two speakers given one name are unnamed separately, by their own lines")
-    func sharedNameUnnamesOwnLines() throws {
-        let store = try makeStore()
-        let meetingID = try makeMeeting(store)
-        let person = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
-        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: person, nameLabel: "Ada Lovelace")
-        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 12", personID: person, nameLabel: "Ada Lovelace")
-        #expect(try MeetingSpeakerRewrite.timestamps(of: "Ada Lovelace", in: #require(try store.meeting(id: meetingID)?.rawTranscript)).count == 3)
-
-        try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 12")
-        let transcript = try #require(try store.meeting(id: meetingID)?.rawTranscript)
-        #expect(transcript.contains("[10:00:05] Speaker 12: Hello from twelve."))
-        #expect(MeetingSpeakerRewrite.timestamps(of: "Ada Lovelace", in: transcript) == ["10:00:02", "10:00:07"])
-    }
-
     private static let sameSecond = """
     [10:00:00] You: Shall we start?
     [10:00:02] Speaker 1: Yes.
@@ -127,23 +112,52 @@ struct MeetingSpeakerNamingTests {
     [10:00:07] Speaker 1: Back to one.
     """
 
-    @Test("two speakers given one name stay apart even when they speak in the same second")
-    func sharedNameSameSecond() throws {
-        let store = try makeStore()
-        let meetingID = try makeMeeting(store, transcript: Self.sameSecond)
-        let person = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
-        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: person, nameLabel: "Ada Lovelace")
-        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 2", personID: person, nameLabel: "Ada Lovelace")
+    /// Two speakers say the same thing in the same second.
+    private static let echo = """
+    [10:00:00] You: Shall we start?
+    [10:00:02] Speaker 1: Yes.
+    [10:00:02] Speaker 2: Yes.
+    [10:00:07] Speaker 1: Back to one.
+    """
 
+    @Test("two speakers given one name are unnamed by their own lines, even identical ones in one second; an edit that makes those lines ambiguous gives them to no one")
+    func sharedNameUndo() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store, transcript: Self.echo)
+        let person = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
+        func nameBoth() throws {
+            try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: person, nameLabel: "Ada Lovelace")
+            try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 2", personID: person, nameLabel: "Ada Lovelace")
+        }
+        try nameBoth()
         try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 2")
         #expect(try store.meeting(id: meetingID)?.rawTranscript == """
         [10:00:00] You: Shall we start?
         [10:00:02] Ada Lovelace: Yes.
-        [10:00:02] Speaker 2: Agreed.
+        [10:00:02] Speaker 2: Yes.
         [10:00:07] Ada Lovelace: Back to one.
         """)
         try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1")
-        #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.sameSecond)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.echo)
+
+        // Edit Transcript deletes the first of the two identical lines: which speaker said the
+        // one left can no longer be told, so neither keeps it.
+        try nameBoth()
+        var edited = try #require(try store.meeting(id: meetingID)?.rawTranscript)
+        edited.removeSubrange(try #require(edited.range(of: "[10:00:02] Ada Lovelace: Yes.\n")))
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: edited)
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.speakerKey) == ["Speaker 1"])
+        #expect(rows.map(\.lineTimes) == [["10:00:07"]])
+        try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == """
+        [10:00:00] You: Shall we start?
+        [10:00:02] Ada Lovelace: Yes.
+        [10:00:07] Speaker 1: Back to one.
+        """)
+        #expect(throws: MeetingSpeakerNamingError.speakerNotFound) {
+            try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 2")
+        }
     }
 
     @Test("renaming from one line renames only the speaker that owns it, never another one sharing its name and second")
