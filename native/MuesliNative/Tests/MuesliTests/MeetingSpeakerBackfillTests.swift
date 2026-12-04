@@ -1,5 +1,6 @@
 import Foundation
 @testable import MuesliCore
+@testable import MuesliNativeApp
 import Testing
 
 /// The backfill over past meetings' saved recordings: align the diarized mix to the labels the
@@ -363,6 +364,42 @@ struct SpeakerBackfillStoreTests {
         #expect(try proposal(store, uninvited, "Speaker 1") == nil)
     }
 
+    @Test("accepting or rejecting a proposal that changed since it was shown does nothing")
+    func changedProposal() throws {
+        let store = try makeStore()
+        let (oneOnOne, _, ada) = try backfilledOneOnOne(store)
+        try store.acceptMeetingSpeakerProposal(meetingID: oneOnOne, speakerKey: "Speaker 1")
+        let group = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.")
+        try record(store, group, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0, 0.7, towards: 5), speechSeconds: 30),
+        ])
+        try store.refreshSpeakerBackfillProposals()
+        #expect(try proposal(store, group, "Speaker 1")?.personID == ada)
+
+        // Ada's voice is forgotten and Grace's named elsewhere; Match again proposes Grace instead.
+        try store.forgetVoice(personID: ada)
+        let other = try makeMeeting(store, transcript: "[11:00:00] Speaker 1: Grace here.")
+        try record(store, other, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(5), speechSeconds: 30),
+        ])
+        let grace = try store.addMeetingSpeakerPerson(meetingID: other, .new(displayName: "Grace Hopper"))
+        try store.nameMeetingSpeaker(meetingID: other, label: "Speaker 1", personID: grace, nameLabel: "Grace Hopper")
+        try store.refreshSpeakerBackfillProposals()
+        #expect(try proposal(store, group, "Speaker 1")?.personID == grace)
+
+        // The review still showed Ada.
+        #expect(throws: MeetingSpeakerNamingError.proposalChanged) {
+            try store.acceptMeetingSpeakerProposal(meetingID: group, speakerKey: "Speaker 1", expecting: ada)
+        }
+        #expect(throws: MeetingSpeakerNamingError.proposalChanged) {
+            try store.rejectSpeakerBackfillProposal(meetingID: group, speakerKey: "Speaker 1", expecting: ada)
+        }
+        let left = try #require(try proposal(store, group, "Speaker 1"))
+        #expect(left.personID == grace && !left.isApplied, "Grace is neither named nor rejected")
+        #expect(try store.voiceprintCount(personID: grace) == 1)
+        #expect(try store.meeting(id: group)?.rawTranscript.contains("Grace") == false)
+    }
+
     @Test("an in-room speaker of a past meeting who sounds like you is proposed as You")
     func inRoomOwnVoice() throws {
         let store = try makeStore()
@@ -392,5 +429,53 @@ struct SpeakerBackfillStoreTests {
         let ada = try person(store, first, Self.ada.0)
         try store.setSelfPerson(ada)
         #expect(try store.selfPerson()?.personID == ada)
+    }
+}
+
+/// What "Accept all checked" takes as the review reloads (after Match again, say).
+@Suite("Speaker backfill checks")
+struct SpeakerBackfillChecksTests {
+    private func proposal(_ key: String, _ personID: String, checked: Bool, score: Double? = nil, applied: Bool = false) -> SpeakerBackfillProposal {
+        SpeakerBackfillProposal(
+            meetingID: 1, meetingTitle: "Synthetic", meetingStart: nil, speakerKey: key, label: key, personID: personID,
+            personName: personID, score: score, kind: .voiceMatch, isChecked: checked, isApplied: applied,
+            speechSeconds: 30, recordingPath: nil, sampleOffset: nil
+        )
+    }
+
+    private func checkedKeys(_ checks: SpeakerBackfillChecks, _ proposals: [SpeakerBackfillProposal]) -> [String] {
+        proposals.filter { checks.isChecked($0) }.map(\.speakerKey)
+    }
+
+    @Test("Alex's choice holds while a proposal stays; a proposal for someone else or a weaker match is unchecked again")
+    func consentFollowsTheProposal() {
+        var checks = SpeakerBackfillChecks()
+        let first = [
+            proposal("Speaker 1", "ada", checked: true, score: 0.8),
+            proposal("Speaker 2", "grace", checked: true, score: 0.8),
+            proposal("Speaker 3", "alan", checked: false, score: 0.55),
+            proposal("Speaker 4", "ada", checked: true, score: 0.8),
+        ]
+        checks.load(first)
+        #expect(checkedKeys(checks, first) == ["Speaker 1", "Speaker 2", "Speaker 4"])
+        checks.set(first[1], checked: false)
+        checks.set(first[2], checked: true)
+        checks.load(first)
+        #expect(checkedKeys(checks, first) == ["Speaker 1", "Speaker 3", "Speaker 4"], "choices survive a reload")
+
+        // Match again: Speaker 1's voice now weakly suggests Grace, Speaker 4 still Ada but weaker,
+        // Speaker 3 Alan a little stronger yet still unchecked by the store.
+        let again = [
+            proposal("Speaker 1", "grace", checked: false, score: 0.45),
+            proposal("Speaker 2", "grace", checked: true, score: 0.8),
+            proposal("Speaker 3", "alan", checked: false, score: 0.6),
+            proposal("Speaker 4", "ada", checked: false, score: 0.6),
+        ]
+        checks.load(again)
+        #expect(checkedKeys(checks, again) == ["Speaker 3"])
+
+        let applied = [proposal("Speaker 3", "alan", checked: false, score: 0.6, applied: true)]
+        checks.load(applied)
+        #expect(checks.isEmpty)
     }
 }

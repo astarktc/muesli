@@ -341,23 +341,32 @@ extension DictationStore {
     /// Accepts a proposal (a backfill proposal or a live suggestion) through the confirm path:
     /// the speaker's lines show the person ("You" for you), the voice becomes the person's
     /// exemplar, and anyone but you joins the meeting's people. Throws `invalidName` when the
-    /// person's name makes no label; name the speaker by hand then.
-    public func acceptMeetingSpeakerProposal(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
+    /// person's name makes no label; name the speaker by hand then. With `expectedPersonID`
+    /// (the person Alex was shown), throws `proposalChanged` when the speaker now proposes
+    /// someone else, as after Match again.
+    public func acceptMeetingSpeakerProposal(
+        meetingID: Int64, speakerKey: String, expecting expectedPersonID: String? = nil, now: Date = Date()
+    ) throws {
         let label = try withChatDatabase { db -> String in
             guard let row = try Self.currentSpeakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
                   row.assignment == .backfill || row.assignment == .suggested, let personID = row.personID
             else { throw MeetingSpeakerNamingError.speakerNotFound }
+            if let expectedPersonID, personID != expectedPersonID { throw MeetingSpeakerNamingError.proposalChanged }
             if personID == (try Self.selfPersonID(db: db)) { return Self.selfLabel }
             guard let label = row.personName.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:))
             else { throw MeetingSpeakerNamingError.invalidName }
             return label
         }
-        try confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: label, now: now)
+        try confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: label,
+                                  expecting: expectedPersonID, now: now)
     }
 
-    /// Rejects a proposal: the person is not proposed for this speaker again.
-    public func rejectSpeakerBackfillProposal(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
-        try unnameMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, now: now)
+    /// Rejects a proposal: the person is not proposed for this speaker again. With
+    /// `expectedPersonID`, only while the speaker still proposes that person.
+    public func rejectSpeakerBackfillProposal(
+        meetingID: Int64, speakerKey: String, expecting expectedPersonID: String? = nil, now: Date = Date()
+    ) throws {
+        try unnameMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, expecting: expectedPersonID, now: now)
     }
 
     /// Undoes the meeting's accepted backfill names: their lines get their labels back, their

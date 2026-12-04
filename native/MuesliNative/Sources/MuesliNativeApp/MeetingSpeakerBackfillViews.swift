@@ -26,11 +26,10 @@ final class MeetingSpeakerBackfillCenter {
     private(set) var proposals: [SpeakerBackfillProposal] = []
     private(set) var me: SpeakerSelfPerson?
     private(set) var proposedMe: SpeakerSelfPerson?
-    /// Proposal ids ticked for "Accept all checked"; starts from the store's checked proposals.
-    var checked: Set<String> = []
+    /// The proposals ticked for "Accept all checked".
+    var checks = SpeakerBackfillChecks()
     var errorMessage: String?
     private var task: Task<Void, Never>?
-    private var seenProposalIDs: Set<String> = []
 
     var isRunning: Bool { runState == .running || runState == .cancelling }
 
@@ -45,11 +44,7 @@ final class MeetingSpeakerBackfillCenter {
         if !isRunning { remaining = (try? await controller.speakerBackfillQueue().count) ?? 0 }
         do {
             let loaded = try await controller.speakerBackfillReview()
-            for proposal in loaded where !seenProposalIDs.contains(proposal.id) || proposal.isApplied {
-                if proposal.isChecked, !proposal.isApplied { checked.insert(proposal.id) } else { checked.remove(proposal.id) }
-            }
-            seenProposalIDs = Set(loaded.filter { !$0.isApplied }.map(\.id))
-            checked.formIntersection(seenProposalIDs)
+            checks.load(loaded)
             proposals = loaded
         } catch {
             errorMessage = "The review list couldn’t load. \(error.localizedDescription)"
@@ -117,11 +112,19 @@ final class MeetingSpeakerBackfillCenter {
     }
 
     func accept(_ proposal: SpeakerBackfillProposal) {
-        perform { try await $0.acceptMeetingSpeakerProposal(meetingID: proposal.meetingID, speakerKey: proposal.speakerKey) }
+        perform {
+            try await $0.acceptMeetingSpeakerProposal(
+                meetingID: proposal.meetingID, speakerKey: proposal.speakerKey, expecting: proposal.personID
+            )
+        }
     }
 
     func reject(_ proposal: SpeakerBackfillProposal) {
-        perform { try await $0.rejectSpeakerBackfillProposal(meetingID: proposal.meetingID, speakerKey: proposal.speakerKey) }
+        perform {
+            try await $0.rejectSpeakerBackfillProposal(
+                meetingID: proposal.meetingID, speakerKey: proposal.speakerKey, expecting: proposal.personID
+            )
+        }
     }
 
     func undo(meetingID: Int64) {
@@ -129,19 +132,21 @@ final class MeetingSpeakerBackfillCenter {
     }
 
     func acceptAllChecked() {
-        let chosen = proposals.filter { checked.contains($0.id) && !$0.isApplied }
+        let chosen = proposals.filter { checks.isChecked($0) }
         perform { controller in
             var failures = 0
             for proposal in chosen {
                 do {
-                    try await controller.acceptMeetingSpeakerProposal(meetingID: proposal.meetingID, speakerKey: proposal.speakerKey)
+                    try await controller.acceptMeetingSpeakerProposal(
+                        meetingID: proposal.meetingID, speakerKey: proposal.speakerKey, expecting: proposal.personID
+                    )
                 } catch {
                     failures += 1
                 }
             }
             if failures > 0 {
                 throw NSError(domain: "MuesliSpeakerBackfill", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "\(failures) of \(chosen.count) couldn’t be accepted (a name that makes no label, or a meeting busy processing). Name those from the meeting’s Speakers list.",
+                    NSLocalizedDescriptionKey: "\(failures) of \(chosen.count) couldn’t be accepted (a name that makes no label, a meeting busy processing, or a proposal that changed). Review those again, or name them from the meeting’s Speakers list.",
                 ])
             }
         }
@@ -157,6 +162,46 @@ final class MeetingSpeakerBackfillCenter {
             }
             await reload()
         }
+    }
+}
+
+/// Which pending proposals "Accept all checked" takes: the store's checked ones when first
+/// shown, then Alex's choice for each. A choice is about the proposal Alex saw: when a reload
+/// (Match again) proposes another person for the speaker, or moves the match from checked to
+/// unchecked, the choice no longer holds and the proposal starts again from the store's.
+struct SpeakerBackfillChecks: Equatable {
+    private(set) var checked: Set<String> = []
+    /// What each pending proposal proposed when last loaded: the person, and whether checked.
+    private var seen: [String: Basis] = [:]
+
+    private struct Basis: Equatable {
+        let personID: String
+        let isChecked: Bool
+    }
+
+    var count: Int { checked.count }
+    var isEmpty: Bool { checked.isEmpty }
+
+    func isChecked(_ proposal: SpeakerBackfillProposal) -> Bool {
+        !proposal.isApplied && checked.contains(proposal.id)
+    }
+
+    mutating func set(_ proposal: SpeakerBackfillProposal, checked isChecked: Bool) {
+        if isChecked, !proposal.isApplied { checked.insert(proposal.id) } else { checked.remove(proposal.id) }
+    }
+
+    /// Takes the review as loaded now.
+    mutating func load(_ proposals: [SpeakerBackfillProposal]) {
+        var loaded: [String: Basis] = [:]
+        for proposal in proposals {
+            let basis = Basis(personID: proposal.personID, isChecked: proposal.isChecked)
+            let previous = seen[proposal.id]
+            let holds = previous.map { $0.personID == basis.personID && !($0.isChecked && !basis.isChecked) } ?? false
+            if proposal.isApplied || !holds { set(proposal, checked: proposal.isChecked) }
+            if !proposal.isApplied { loaded[proposal.id] = basis }
+        }
+        seen = loaded
+        checked.formIntersection(loaded.keys)
     }
 }
 
@@ -318,8 +363,8 @@ struct SpeakerBackfillSheet: View {
             Spacer()
             Button("Match again") { center.matchAgain() }
                 .help("Propose again against the voices enrolled now, after accepting one-on-ones.")
-            Button("Accept all checked (\(center.checked.count))") { center.acceptAllChecked() }
-                .disabled(center.checked.isEmpty)
+            Button("Accept all checked (\(center.checks.count))") { center.acceptAllChecked() }
+                .disabled(center.checks.isEmpty)
                 .keyboardShortcut(.defaultAction)
         }
         .controlSize(.small)
@@ -349,8 +394,8 @@ struct SpeakerBackfillSheet: View {
     private func row(_ proposal: SpeakerBackfillProposal) -> some View {
         HStack(spacing: MuesliTheme.spacing8) {
             Toggle("", isOn: Binding(
-                get: { center.checked.contains(proposal.id) },
-                set: { if $0 { center.checked.insert(proposal.id) } else { center.checked.remove(proposal.id) } }
+                get: { center.checks.isChecked(proposal) },
+                set: { center.checks.set(proposal, checked: $0) }
             ))
             .labelsHidden()
             VStack(alignment: .leading, spacing: 1) {

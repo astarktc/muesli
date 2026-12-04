@@ -289,6 +289,7 @@ case "${shard}" in
       SpeakerBackfillOneOnOneTests
       SpeakerBackfillVoiceProposalTests
       SpeakerBackfillStoreTests
+      SpeakerBackfillChecksTests
       MeetingSpeakerOwnVoiceTests
       MeetingSystemAudioTrackTests
       MeetingSummaryBackendTests
