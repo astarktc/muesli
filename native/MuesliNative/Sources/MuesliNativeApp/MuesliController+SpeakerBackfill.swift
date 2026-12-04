@@ -102,8 +102,10 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: nil, transcriptChanged: false)
     }
 
-    func rejectSpeakerBackfillProposal(meetingID: Int64, speakerKey: String) async throws {
-        try await onSpeakerStore { try $0.rejectSpeakerBackfillProposal(meetingID: meetingID, speakerKey: speakerKey) }
+    func rejectSpeakerBackfillProposal(meetingID: Int64, speakerKey: String, expecting personID: String) async throws {
+        try await onSpeakerStore {
+            try $0.rejectSpeakerBackfillProposal(meetingID: meetingID, speakerKey: speakerKey, expecting: personID)
+        }
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: false)
     }
 

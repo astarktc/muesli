@@ -48,7 +48,9 @@ final class MeetingSpeakerNamingModel {
         if speaker.isProposal {
             Task {
                 do {
-                    try await controller.acceptMeetingSpeakerProposal(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey)
+                    try await controller.acceptMeetingSpeakerProposal(
+                        meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, expecting: speaker.personID
+                    )
                 } catch MeetingSpeakerNamingError.invalidName {
                     name(label: speaker.label, line: speaker.lineRefs.first)
                 } catch {
@@ -58,7 +60,11 @@ final class MeetingSpeakerNamingModel {
             }
             return
         }
-        perform { try await $0.confirmMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, nameLabel: speaker.label) }
+        perform {
+            try await $0.confirmMeetingSpeaker(
+                meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, nameLabel: speaker.label, expecting: speaker.personID
+            )
+        }
     }
 
     /// "This is me": the speaker's lines read "You" and the voice becomes yours. Asks who you
@@ -88,7 +94,7 @@ final class MeetingSpeakerNamingModel {
     }
 
     func unname(_ speaker: MeetingSpeaker) {
-        perform { try await $0.unnameMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey) }
+        perform { try await $0.unnameMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, expecting: speaker.personID) }
     }
 
     func askToForgetVoice(of speaker: MeetingSpeaker) {

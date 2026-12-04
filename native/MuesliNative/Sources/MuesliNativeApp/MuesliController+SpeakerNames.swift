@@ -50,25 +50,30 @@ extension MuesliController {
 
     /// Confirms an automatic or suggested match under `nameLabel`: its voice becomes an
     /// exemplar, and the person joins the meeting's people unless they attend.
-    func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String) async throws {
+    /// `expecting` is the person shown, so a match that changed meanwhile is not confirmed.
+    func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String, expecting personID: String?) async throws {
         try await onSpeakerStore {
-            try $0.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: nameLabel)
+            try $0.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: nameLabel, expecting: personID)
         }
         NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meetingID)
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
-    /// Accepts a suggestion or a backfill proposal under the person's name ("You" for you).
-    func acceptMeetingSpeakerProposal(meetingID: Int64, speakerKey: String) async throws {
-        try await onSpeakerStore { try $0.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: speakerKey) }
+    /// Accepts a suggestion or a backfill proposal under the person's name ("You" for you),
+    /// while it still proposes `expecting`, the person shown.
+    func acceptMeetingSpeakerProposal(meetingID: Int64, speakerKey: String, expecting personID: String?) async throws {
+        try await onSpeakerStore {
+            try $0.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: speakerKey, expecting: personID)
+        }
         NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meetingID)
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
     /// Undoes an automatic name or rejects a suggestion (the person is not offered again for
-    /// this speaker), or removes a name given by hand.
-    func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String) async throws {
-        try await onSpeakerStore { try $0.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey) }
+    /// this speaker), or removes a name given by hand; only while its person is `expecting`,
+    /// the person shown.
+    func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String, expecting personID: String?) async throws {
+        try await onSpeakerStore { try $0.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, expecting: personID) }
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
