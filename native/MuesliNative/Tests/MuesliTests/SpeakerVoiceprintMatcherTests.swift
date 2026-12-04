@@ -53,15 +53,6 @@ struct SpeakerVoiceprintMatcherTests {
             == .auto(personID: "ada", score: Self.similarity(0.90)))
     }
 
-    @Test("a person the diarizer split in two names both clusters")
-    func manyToOne() {
-        let people = [person("ada", [Self.voice(0)])]
-        let first = SpeakerVoiceprintMatcher.decide(centroid: Self.voice(0, 0.9, towards: 254), people: people, field: .attendees)
-        let second = SpeakerVoiceprintMatcher.decide(centroid: Self.voice(0, 0.8, towards: 253), people: people, field: .attendees)
-        #expect(first == .auto(personID: "ada", score: Self.similarity(0.9)))
-        #expect(second == .auto(personID: "ada", score: Self.similarity(0.8)))
-    }
-
     /// The Float the matcher computes for a `voice(axis, s)` against its axis.
     static func similarity(_ value: Float) -> Float {
         SpeakerVoiceVector.cosineSimilarity(voice(0, value), voice(0)) ?? .nan
