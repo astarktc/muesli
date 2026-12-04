@@ -1,5 +1,6 @@
 import Testing
 @testable import MuesliNativeApp
+import MuesliCore
 
 @Suite("Transcript chat message parsing")
 struct TranscriptChatMessageTests {
@@ -55,6 +56,16 @@ struct TranscriptChatMessageTests {
             "Grace Hopper: no timestamp, no speaker",
         ])
         #expect(messages.allSatisfy { !$0.isUser })
+    }
+
+    @Test("each speaker message finds its transcript line, for the naming menu")
+    func speakerLinesByMessage() {
+        let transcript = "[10:00:00] You: hi\r\n\r\n   \nplain text\n[10:00:02] Speaker 1: yes\n[10:00:02] Ada Lovelace: yes"
+        let messages = TranscriptChatMessage.messages(from: transcript)
+        let lines = MeetingSpeakerRewrite.linesByMessage(in: transcript)
+        #expect(messages.map { lines[$0.id]?.timestamp } == ["10:00:00", nil, "10:00:02", "10:00:02"])
+        #expect(lines[2] != lines[3], "two lines in one second with one text are still two lines")
+        #expect(lines[3] == MeetingSpeakerRewrite.lines(of: "Ada Lovelace", in: transcript).first)
     }
 
     @Test("plain transcript lines are preserved")

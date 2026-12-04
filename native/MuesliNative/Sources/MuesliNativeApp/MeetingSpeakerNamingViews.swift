@@ -26,24 +26,20 @@ final class MeetingSpeakerNamingModel {
         if self.meetingID == meetingID { speakers = loaded }
     }
 
-    /// The speaker behind a bubble: the row whose lines carry the label (by line time when
-    /// several share it).
-    func speaker(forLabel label: String, timestamp: String?) -> MeetingSpeaker? {
-        let sharing = speakers.filter { $0.label == label }
-        if sharing.count > 1, let timestamp, let row = sharing.first(where: { $0.lineTimes.contains(timestamp) }) {
-            return row
-        }
-        return sharing.first
+    /// The speaker behind a bubble: the row that owns its line (`MeetingSpeaker.owner`), never
+    /// a guess between speakers that share a name.
+    func speaker(forLabel label: String, line: MeetingSpeakerRewrite.LineRef?) -> MeetingSpeaker? {
+        MeetingSpeaker.owner(ofLabel: label, line: line, among: speakers)
     }
 
-    /// A diarized label, or a label one of this meeting's speakers carries.
-    func canName(label: String) -> Bool {
-        MeetingSpeakerLabels.isDiarizedLabel(label) || speakers.contains { $0.label == label }
+    /// A diarized label, or a line one of this meeting's speakers owns.
+    func canName(label: String, line: MeetingSpeakerRewrite.LineRef?) -> Bool {
+        MeetingSpeakerLabels.isDiarizedLabel(label) || speaker(forLabel: label, line: line) != nil
     }
 
-    func name(label: String, timestamp: String?) {
+    func name(label: String, line: MeetingSpeakerRewrite.LineRef?) {
         guard let meetingID else { return }
-        target = MeetingSpeakerNamingTarget(meetingID: meetingID, label: label, timestamp: timestamp)
+        target = MeetingSpeakerNamingTarget(meetingID: meetingID, label: label, line: line)
     }
 
     /// Confirms an automatic name, or accepts a suggestion under the person's name label (the
@@ -54,7 +50,7 @@ final class MeetingSpeakerNamingModel {
                 do {
                     try await controller.acceptMeetingSpeakerProposal(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey)
                 } catch MeetingSpeakerNamingError.invalidName {
-                    name(label: speaker.label, timestamp: speaker.lineTimes.first)
+                    name(label: speaker.label, line: speaker.lineRefs.first)
                 } catch {
                     errorMessage = error.localizedDescription
                 }
@@ -67,14 +63,14 @@ final class MeetingSpeakerNamingModel {
 
     /// "This is me": the speaker's lines read "You" and the voice becomes yours. Asks who you
     /// are first when no one is.
-    func markAsMe(label: String, timestamp: String?) {
+    func markAsMe(label: String, line: MeetingSpeakerRewrite.LineRef?) {
         guard let meetingID else { return }
-        let target = MeetingSpeakerNamingTarget(meetingID: meetingID, label: label, timestamp: timestamp)
+        let target = MeetingSpeakerNamingTarget(meetingID: meetingID, label: label, line: line)
         Task {
             if await controller.selfPerson() == nil {
                 meTarget = target
             } else {
-                perform { try await $0.nameMeetingSpeakerAsMe(meetingID: target.meetingID, label: target.label, at: target.timestamp) }
+                perform { try await $0.nameMeetingSpeakerAsMe(meetingID: target.meetingID, label: target.label, at: target.line) }
             }
         }
     }
@@ -87,7 +83,7 @@ final class MeetingSpeakerNamingModel {
     func chooseMeThenMark(_ personID: String, target: MeetingSpeakerNamingTarget) {
         perform { controller in
             try await controller.setSelfPerson(personID)
-            try await controller.nameMeetingSpeakerAsMe(meetingID: target.meetingID, label: target.label, at: target.timestamp)
+            try await controller.nameMeetingSpeakerAsMe(meetingID: target.meetingID, label: target.label, at: target.line)
         }
     }
 
@@ -118,27 +114,30 @@ final class MeetingSpeakerNamingModel {
 struct MeetingSpeakerNamingTarget: Identifiable, Equatable {
     let meetingID: Int64
     let label: String
-    let timestamp: String?
-    var id: String { "\(meetingID)|\(label)|\(timestamp ?? "")" }
+    /// The line it was asked from, which tells speakers that share a name apart.
+    let line: MeetingSpeakerRewrite.LineRef?
+    var id: String { "\(meetingID)|\(label)|\(line.map { "\($0.timestamp)|\($0.digest)|\($0.occurrence)" } ?? "")" }
 }
 
 /// Adds the naming menu to a transcript bubble whose speaker can be named.
 struct MeetingSpeakerBubbleMenu: ViewModifier {
     let message: TranscriptChatMessage
+    /// The transcript line behind the message (`MeetingSpeakerRewrite.line(atMessage:in:)`).
+    let line: MeetingSpeakerRewrite.LineRef?
     let model: MeetingSpeakerNamingModel?
     let isEnabled: Bool
 
     func body(content: Content) -> some View {
-        if let model, isEnabled, let label = message.speaker, model.canName(label: label) {
-            let speaker = model.speaker(forLabel: label, timestamp: message.timestamp)
+        if let model, isEnabled, let label = message.speaker, model.canName(label: label, line: line) {
+            let speaker = model.speaker(forLabel: label, line: line)
             content.contextMenu {
                 if let speaker, speaker.assignment == .auto {
                     Button("Confirm \(label)") { model.confirm(speaker) }
                     Button("Undo Auto Name") { model.unname(speaker) }
                     Divider()
-                    Button("Rename \(label)…") { model.name(label: label, timestamp: message.timestamp) }
+                    Button("Rename \(label)…") { model.name(label: label, line: line) }
                 } else if let speaker, speaker.isNamed {
-                    Button("Rename \(label)…") { model.name(label: label, timestamp: message.timestamp) }
+                    Button("Rename \(label)…") { model.name(label: label, line: line) }
                     Button("Unname \(label)") { model.unname(speaker) }
                     Divider()
                     Button("Forget \(speaker.personName ?? label)'s Voice…") { model.askToForgetVoice(of: speaker) }
@@ -148,9 +147,9 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
                         Button("Not \(person)") { model.unname(speaker) }
                         Divider()
                     }
-                    Button("Name \(label)…") { model.name(label: label, timestamp: message.timestamp) }
+                    Button("Name \(label)…") { model.name(label: label, line: line) }
                     if MeetingSpeakerNamingModel.isInRoom(label) {
-                        Button("This Is Me") { model.markAsMe(label: label, timestamp: message.timestamp) }
+                        Button("This Is Me") { model.markAsMe(label: label, line: line) }
                     }
                 }
             }
@@ -375,7 +374,7 @@ struct MeetingSpeakerNamingSheet: View {
         let label = nameLabel
         model.perform { controller in
             try await controller.nameMeetingSpeaker(
-                meetingID: target.meetingID, label: target.label, at: target.timestamp, person: person, nameLabel: label
+                meetingID: target.meetingID, label: target.label, at: target.line, person: person, nameLabel: label
             )
         }
         dismiss()
@@ -473,7 +472,7 @@ struct MeetingSpeakersButton: View {
                 Button("Reject") { model.unname(speaker) }
             case .manual, .confirmed:
                 Menu("Named") {
-                    Button("Rename…") { isPresented = false; model.name(label: speaker.label, timestamp: speaker.lineTimes.first) }
+                    Button("Rename…") { isPresented = false; model.name(label: speaker.label, line: speaker.lineRefs.first) }
                     Button("Unname") { model.unname(speaker) }
                     Divider()
                     Button("Forget \(speaker.personName ?? speaker.label)'s Voice…") { model.askToForgetVoice(of: speaker) }
@@ -481,9 +480,9 @@ struct MeetingSpeakersButton: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             case .rejected, nil:
-                Button("Name…") { isPresented = false; model.name(label: speaker.label, timestamp: speaker.lineTimes.first) }
+                Button("Name…") { isPresented = false; model.name(label: speaker.label, line: speaker.lineRefs.first) }
                 if MeetingSpeakerNamingModel.isInRoom(speaker.speakerKey) {
-                    Button("This Is Me") { model.markAsMe(label: speaker.label, timestamp: speaker.lineTimes.first) }
+                    Button("This Is Me") { model.markAsMe(label: speaker.label, line: speaker.lineRefs.first) }
                 }
             }
         }

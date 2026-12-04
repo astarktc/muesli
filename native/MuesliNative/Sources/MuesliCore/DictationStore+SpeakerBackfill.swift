@@ -163,10 +163,8 @@ extension DictationStore {
                     if isYou, observation.centroid == nil || observation.speechSeconds < VoiceprintExemplars.minimumSpeechSeconds {
                         continue
                     }
-                    var seen = Set<String>()
-                    let lineTimes = lines.filter { $0.label == label }.map(\.timestamp).filter { seen.insert($0).inserted }
                     try Self.insertObservedSpeaker(observation, meetingID: meetingID, channel: Self.mixChannel,
-                                                   lineTimes: lineTimes, now: now, db: db)
+                                                   lineRefs: lines.filter { $0.label == label }.map(\.ref), now: now, db: db)
                 }
                 try Self.proposeBackfill(meetingID: meetingID, now: now, db: db)
             }
@@ -219,7 +217,7 @@ extension DictationStore {
                         score: row.score, kind: Self.backfillKind(key: row.speakerKey, score: row.score),
                         isChecked: assignment == .backfill, isApplied: assignment == .confirmed,
                         speechSeconds: row.speechSeconds, recordingPath: recording,
-                        sampleOffset: lines.filter { row.lineTimes.contains($0.timestamp) && $0.label == row.label }
+                        sampleOffset: lines.filter { row.lineRefs.contains($0.ref) }
                             .max { $0.end - $0.offset < $1.end - $1.offset }?.offset
                     )
                 }
@@ -259,15 +257,13 @@ extension DictationStore {
             try Self.voiceTransaction(db: db) {
                 for row in try Self.speakerRows(meetingID: meetingID, db: db)
                 where row.channel == Self.mixChannel && row.assignment == .confirmed {
-                    var lineTimes = row.lineTimes
                     if row.label != row.speakerKey {
                         let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
-                        let speaker = ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
-                        lineTimes = try relabel(speaker, to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
+                        try relabel(ResolvedSpeaker(row), to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
                     }
                     try Self.upsertSpeaker(meetingID: meetingID, key: row.speakerKey, label: row.speakerKey, channel: row.channel,
                                            personID: row.personID, assignment: .suggested, score: row.score,
-                                           lineTimes: lineTimes, now: now, db: db)
+                                           lineRefs: row.lineRefs, now: now, db: db)
                     try Self.removeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, db: db)
                 }
             }
@@ -376,7 +372,7 @@ extension DictationStore {
             guard proposal != nil || row.assignment != nil else { continue }
             try upsertSpeaker(meetingID: meetingID, key: row.speakerKey, label: row.label, channel: row.channel,
                               personID: proposal?.personID, assignment: proposal.map { $0.checked ? .backfill : .suggested },
-                              score: proposal?.score.map(Double.init), lineTimes: row.lineTimes, now: now, db: db)
+                              score: proposal?.score.map(Double.init), lineRefs: row.lineRefs, now: now, db: db)
         }
     }
 

@@ -2511,6 +2511,8 @@ private struct MeetingTranscriptView: View {
     var speakerNamingEnabled = false
     @State private var messages: [TranscriptChatMessage]
     @State private var speakerNames: MeetingSpeakerNamingModel?
+    /// Voiceprints patch: the transcript line behind each message, for its naming menu.
+    @State private var speakerLines: [Int: MeetingSpeakerRewrite.LineRef]
 
     init(transcript: String, highlightedRange: NSRange? = nil, meetingID: Int64? = nil,
          controller: MuesliController? = nil, speakerNamingEnabled: Bool = false) {
@@ -2520,6 +2522,7 @@ private struct MeetingTranscriptView: View {
         self.speakerNamingEnabled = speakerNamingEnabled
         _messages = State(initialValue: TranscriptChatMessage.messages(from: transcript))
         _speakerNames = State(initialValue: controller.map(MeetingSpeakerNamingModel.init))
+        _speakerLines = State(initialValue: MeetingSpeakerRewrite.linesByMessage(in: transcript))
     }
 
     var body: some View {
@@ -2535,7 +2538,8 @@ private struct MeetingTranscriptView: View {
                 } else {
                     ForEach(messages) { message in
                         TranscriptChatBubble(message: message)
-                            .modifier(MeetingSpeakerBubbleMenu(message: message, model: speakerNames, isEnabled: speakerNamingEnabled))
+                            .modifier(MeetingSpeakerBubbleMenu(message: message, line: speakerLines[message.id], model: speakerNames,
+                                                               isEnabled: speakerNamingEnabled))
                             .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
                             .id(message.id)
                     }
@@ -2550,6 +2554,7 @@ private struct MeetingTranscriptView: View {
         .onChange(of: highlightedRange) { _, _ in if let id = highlightedMessageID { proxy.scrollTo(id, anchor: .center) } }
         .onChange(of: transcript) { _, newTranscript in
             messages = TranscriptChatMessage.messages(from: newTranscript)
+            speakerLines = MeetingSpeakerRewrite.linesByMessage(in: newTranscript)
         }
         }
         .modifier(MeetingSpeakerNamingHost(model: speakerNames, meetingID: meetingID))

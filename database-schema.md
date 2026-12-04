@@ -576,7 +576,7 @@ transaction, readers treat a missing table as empty, and it has no foreign key
 | `person_id` | `meeting_people.id` as written; reads resolve it through active `meeting_people_merges`. |
 | `assigned_by` | `manual` (named by hand), `auto` (voice match, unconfirmed), `confirmed`, `suggested` (offered, transcript unchanged), `backfill` (proposed by the backfill and checked for acceptance, transcript unchanged) or `rejected` (undone; `person_id` is not offered again). |
 | `score` | Cosine similarity of the voice match. |
-| `line_times` | JSON array of the timestamps of the speaker's lines, so two speakers given one name are unnamed separately. |
+| `line_refs` | JSON array of the speaker's lines, each `{"t": timestamp, "d": digest, "n": occurrence}`: the line's timestamp, a 64-bit FNV-1a hex digest of the line after its label, and which line with that timestamp and digest it is in transcript order (`MeetingSpeakerRewrite.LineRef`). Renaming touches none of the three, so two speakers given one name stay apart even within one second; a renaming rewrites exactly these lines or nothing. |
 | `updated_at` | Unix seconds. |
 
 A live meeting writes one row per system-audio speaker with lines when it
