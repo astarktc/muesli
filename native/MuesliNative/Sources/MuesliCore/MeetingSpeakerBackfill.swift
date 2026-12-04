@@ -125,6 +125,10 @@ public enum MeetingSpeakerAligner {
 
 /// What the backfill proposes for review. Pure.
 public enum SpeakerBackfillPolicy {
+    /// A meeting whose recording failed to diarize this many times is not taken again; its
+    /// labels stay recorded without voices, as for a meeting whose recording is gone.
+    public static let maximumScanFailures = 3
+
     public struct VoiceProposal: Equatable, Sendable {
         public let personID: String
         public let score: Float
