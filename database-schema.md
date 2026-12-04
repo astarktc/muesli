@@ -578,6 +578,7 @@ transaction, readers treat a missing table as empty, and it has no foreign key
 | `score` | Cosine similarity of the voice match. |
 | `line_refs` | JSON array of the speaker's lines, each `{"t": timestamp, "d": digest, "n": occurrence, "c": count}`: the line's timestamp, a 64-bit FNV-1a hex digest of the line after its label, which line with that timestamp and digest it is in transcript order, and how many lines share them (`MeetingSpeakerRewrite.LineRef`; a missing `c` reads as 1). Renaming touches none of the four, so two speakers given one name stay apart even within one second; a renaming rewrites exactly these lines or nothing. When lines with one timestamp and digest are added or deleted, none of them resolves any more, so a deleted duplicate never hands its speaker's identity to the line left. |
 | `updated_at` | Unix seconds. |
+| `sample_start`, `sample_seconds` | Where the voice is heard alone in the meeting's saved recording, for the backfill review's ▶: the longest stretch of the speaker's own diarized cluster within its lines, at most 8 s and at least 2 s. NULL without a voice, and for rows of a scan that stored none. Added by `ALTER TABLE` the first time a write or the backfill queue finds a table without them. |
 
 A live meeting writes one row per system-audio speaker with lines when it
 stops, and with "Identify in-room speakers" on one `mic` row per in-room
@@ -599,7 +600,11 @@ When its recording fails to diarize, the backfill still writes the label rows
 `updated_at`; created the same way, swept with deleted meetings, cleared by a
 good scan or a re-transcription). Such a meeting is queued again until its
 third failure; the retry gives its rows the voices they lack, aligned under
-their keys, and a row named or accepted since enrols its voice then. Other
+their keys, and a row named or accepted since enrols its voice then. Adding
+the sample columns to an existing table also counts one failure for each
+meeting whose rows are all `mix` and none `manual`, `auto`, `confirmed` or
+`rejected`, so each such meeting is scanned once more through the retry, which
+stores the samples and keeps its rows and proposals. Other
 writers of `raw_transcript` (Edit Transcript, Send's Replace, sync) do not
 touch these rows; reads and every mutation check them against the transcript
 as it is (`MeetingSpeaker.reconciled`): a row keeps the lines that still carry

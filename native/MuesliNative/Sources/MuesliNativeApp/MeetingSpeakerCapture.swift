@@ -42,8 +42,9 @@ enum MeetingSpeakerCapture {
     }
 
     /// The backfill's speakers of a past meeting: each voice label of its live transcript the
-    /// saved recording's diarization aligns to one cluster, with that cluster's voice and
-    /// speech. Labels that align to no cluster get no observation.
+    /// saved recording's diarization aligns to one cluster, with that cluster's voice, speech
+    /// and the stretch of the recording to play it from (`MeetingSpeakerAligner.voiceSample`).
+    /// Labels that align to no cluster get no observation.
     static func backfillObservations(
         transcript: String,
         timelineStart: Date,
@@ -54,20 +55,20 @@ enum MeetingSpeakerCapture {
         for segment in segments {
             seconds[segment.speakerId, default: 0] += Double(max(0, segment.durationSeconds))
         }
-        let matches = MeetingSpeakerAligner.align(
-            transcript: transcript,
-            timelineStart: timelineStart,
-            segments: segments.map {
-                .init(cluster: $0.speakerId, start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds))
-            }
-        )
+        let aligned: [MeetingSpeakerAligner.Segment] = segments.map {
+            .init(cluster: $0.speakerId, start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds))
+        }
+        let matches = MeetingSpeakerAligner.align(transcript: transcript, timelineStart: timelineStart, segments: aligned)
         return matches.keys.sorted().compactMap { label in
             guard let cluster = matches[label]?.cluster else { return nil }
             let speech = seconds[cluster] ?? 0
             return MeetingSpeakerObservation(
                 key: label,
                 centroid: speech >= VoiceprintExemplars.minimumSpeechSeconds ? centroids[cluster] : nil,
-                speechSeconds: speech
+                speechSeconds: speech,
+                sample: MeetingSpeakerAligner.voiceSample(
+                    label: label, cluster: cluster, transcript: transcript, timelineStart: timelineStart, segments: aligned
+                )
             )
         }
     }
