@@ -312,7 +312,7 @@ extension DictationStore {
     static func voiceCandidates(
         meetingID: Int64, ownVoice: Bool, db: OpaquePointer?
     ) throws -> (people: [SpeakerVoiceprintMatcher.Person], field: SpeakerVoiceprintMatcher.Field) {
-        let exemplars = try exemplarRows(db: db)
+        let exemplars = try activeExemplarRows(db: db)
         let me = try selfPersonID(db: db)
         let byPerson = Dictionary(grouping: exemplars, by: \.personID)
         if ownVoice {

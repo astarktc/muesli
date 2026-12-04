@@ -40,7 +40,7 @@ extension DictationStore {
                 let me = try Self.selfPersonID(db: db)
                 let attendees = try Self.calendarAttendees(meetingID: meetingID, db: db).union(previousVoices.keys)
                     .subtracting([me].compactMap { $0 })
-                let enrolled = Dictionary(grouping: try Self.exemplarRows(db: db), by: \.personID)
+                let enrolled = Dictionary(grouping: try Self.activeExemplarRows(db: db), by: \.personID)
                 let field: SpeakerVoiceprintMatcher.Field = attendees.isEmpty ? .everyone : .attendees
                 let candidateIDs = field == .attendees ? attendees : Set(enrolled.keys).subtracting([me].compactMap { $0 })
                 let people = candidateIDs.sorted().compactMap { personID -> SpeakerVoiceprintMatcher.Person? in
