@@ -108,24 +108,22 @@ extension DictationStore {
 
     /// Past meetings to backfill, oldest first: not deleted, not recording or processing, with
     /// a saved recording path, at least one generic speaker label ("Speaker N", "Local speaker
-    /// N"), no name label yet, and no speaker rows (live voices, or done by an earlier run).
-    /// Whether the recording file still exists is the caller's to check.
+    /// N"), no name label yet, and no speaker rows as its transcript has them now (live voices,
+    /// or done by an earlier run; rows that all went stale under another writer do not count,
+    /// as for every reader: `currentSpeakerRows`). Whether the recording file still exists is
+    /// the caller's to check.
     public func speakerBackfillQueue() throws -> [SpeakerBackfillMeeting] {
         try withChatDatabase { db in
-            let hasRows = try Self.speakerTableExists(db: db)
             let rows = try Self.voiceRows("""
                 SELECT id, title, start_time, saved_recording_path, raw_transcript, source FROM meetings
                 WHERE deleted_at IS NULL AND meeting_status NOT IN ('recording', 'processing')
                   AND saved_recording_path IS NOT NULL AND TRIM(saved_recording_path) != ''
-                  \(hasRows ? "AND id NOT IN (SELECT meeting_id FROM \(Self.meetingSpeakersTable))" : "")
                 ORDER BY julianday(start_time), id
                 """, db: db) { row in
                 (row.int(0), row.text(1) ?? "", row.text(2) ?? "", row.text(3) ?? "", row.text(4) ?? "", row.text(5) ?? "")
             }
-            return rows.compactMap { id, title, start, path, transcript, source in
-                let labels = MeetingSpeakerRewrite.speakerLines(in: transcript).map(\.label)
-                guard labels.contains(where: MeetingSpeakerLabels.isDiarizedLabel),
-                      !labels.contains(where: MeetingSpeakerLabels.isNameLabel),
+            return try rows.compactMap { id, title, start, path, transcript, source in
+                guard try Self.isBackfillable(meetingID: id, transcript: transcript, db: db),
                       let startTime = Self.backfillDate(start) else { return nil }
                 return SpeakerBackfillMeeting(
                     meetingID: id, title: title, startTime: startTime, recordingPath: path, transcript: transcript,
@@ -133,6 +131,15 @@ extension DictationStore {
                 )
             }
         }
+    }
+
+    /// The queue's test for one meeting's transcript: a generic label, no name label, and no
+    /// speaker rows as the transcript has them now.
+    private static func isBackfillable(meetingID: Int64, transcript: String, db: OpaquePointer?) throws -> Bool {
+        let labels = MeetingSpeakerRewrite.speakerLines(in: transcript).map(\.label)
+        guard labels.contains(where: MeetingSpeakerLabels.isDiarizedLabel),
+              !labels.contains(where: MeetingSpeakerLabels.isNameLabel) else { return false }
+        return try currentSpeakerRows(meetingID: meetingID, db: db).isEmpty
     }
 
     // MARK: - Recording a meeting's voices
@@ -148,10 +155,11 @@ extension DictationStore {
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 try Self.createSpeakerTables(db: db)
-                guard try Self.speakerRows(meetingID: meetingID, db: db).isEmpty else { return }
+                // As every mutation does: rows that went stale are dropped first.
+                try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
+                guard try Self.isBackfillable(meetingID: meetingID, transcript: transcript, db: db) else { return }
                 let lines = MeetingSpeakerRewrite.speakerLines(in: transcript)
-                guard !lines.contains(where: { MeetingSpeakerLabels.isNameLabel($0.label) }) else { return }
                 let voices = Dictionary(observations.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
                 var labels: [String] = []
                 for line in lines where MeetingSpeakerAligner.isVoiceLabel(line.label) && !labels.contains(line.label) {
