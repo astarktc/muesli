@@ -333,9 +333,10 @@ final class MeetingSession {
     var manualNotesProvider: (() async -> String?)?
     var participantNamesProvider: (() async -> [String])?
     var awaitPendingRosterPersistence: (@Sendable () async -> Void)?
-    /// Voiceprints patch: records the system channel's speakers and returns the transcript to
-    /// keep (renumbered for a resumed meeting, recognized voices named).
-    var meetingSpeakersRecorder: ((String, [MeetingSpeakerObservation]) async -> String)?
+    /// Voiceprints patch: records the system channel's speakers, then the room microphone's
+    /// ("Local speaker N"), and returns the transcript to keep (renumbered for a resumed
+    /// meeting, recognized voices named, your own voice shown as "You").
+    var meetingSpeakersRecorder: ((String, _ system: [MeetingSpeakerObservation], _ mic: [MeetingSpeakerObservation]) async -> String)?
     var liveTitleProvider: (() async -> String?)?
     /// Formatted notes of the predecessor meeting when this session records a
     /// follow-up; injected into the summary prompt for action-item carry-forward.
@@ -1422,16 +1423,19 @@ final class MeetingSession {
         }
 
         var micDiarizationSegments: [TimedSpeakerSegment]?
+        var micSpeakerCentroids: [String: [Float]] = [:]
         var micDiarizationError = micDiarizationSetupError
         if let micDiarizationURL {
             // In-person meetings: split the room mic into local speakers. Best-effort;
             // on failure the mic channel keeps its single "You" label.
             onProgress?(.diarizingSpeakers)
             do {
-                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL, backend: currentBackend())
+                let result = try await transcriptionCoordinator.diarizeRecordedAudioWithCentroids(at: micDiarizationURL, backend: currentBackend())
+                let segments = result.segments
                 let speakerCount = Set(segments.map(\.speakerId)).count
                 fputs("[meeting] mic diarization complete: \(segments.count) segments, \(speakerCount) speakers\n", stderr)
                 micDiarizationSegments = segments
+                micSpeakerCentroids = result.speakerCentroids
             } catch {
                 micDiarizationError = error
                 fputs("[meeting] mic diarization failed, keeping single mic speaker: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
@@ -1530,8 +1534,11 @@ final class MeetingSession {
         let speakerObservations = MeetingSpeakerCapture.observations(
             segments: protectedTranscriptInputs.diarizationSegments ?? [], centroids: systemSpeakerCentroids
         )
-        if let meetingSpeakersRecorder, !speakerObservations.isEmpty {
-            rawTranscript = await meetingSpeakersRecorder(rawTranscript, speakerObservations)
+        let micSpeakerObservations = MeetingSpeakerCapture.micObservations(
+            segments: protectedTranscriptInputs.micDiarizationSegments, centroids: micSpeakerCentroids
+        )
+        if let meetingSpeakersRecorder, !speakerObservations.isEmpty || !micSpeakerObservations.isEmpty {
+            rawTranscript = await meetingSpeakersRecorder(rawTranscript, speakerObservations, micSpeakerObservations)
         }
 
         let titleManualNotes = await manualNotesProvider?()
