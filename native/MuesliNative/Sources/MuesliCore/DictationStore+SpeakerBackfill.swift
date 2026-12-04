@@ -69,10 +69,13 @@ public struct SpeakerBackfillProposal: Identifiable, Equatable, Sendable {
     /// Accepted: the transcript shows the person.
     public let isApplied: Bool
     public let speechSeconds: Double
-    /// The meeting's saved recording and where in it the speaker's longest line starts, to
-    /// play a sample of the voice.
+    /// The scan heard this speaker's voice. Without one (a one-on-one proposed from the invite
+    /// alone) there is nothing to play.
+    public let hasVoice: Bool
+    /// The meeting's saved recording, and where in it this voice is heard alone (stored by the
+    /// scan; nil without a voice or from a scan that stored none).
     public let recordingPath: String?
-    public let sampleOffset: Double?
+    public let sample: SpeakerVoiceSample?
 
     public var id: String { "\(meetingID)|\(speakerKey)" }
 }
@@ -141,10 +144,14 @@ extension DictationStore {
     /// transcript has them now: live voices or an earlier run's; rows that all went stale under
     /// another writer do not count, as for every reader, `currentSpeakerRows`) or scanned by a
     /// run whose diarization failed fewer than `SpeakerBackfillPolicy.maximumScanFailures`
-    /// times. Whether the recording file still exists is the caller's to check. With
-    /// `meetingID`, that meeting as it is now, if it is queued.
+    /// times (which includes, once, each meeting a scan left without voice samples and nobody
+    /// reviewed: `addSampleColumns`). Whether the recording file still exists is the caller's
+    /// to check. With `meetingID`, that meeting as it is now, if it is queued.
     public func speakerBackfillQueue(meetingID: Int64? = nil) throws -> [SpeakerBackfillMeeting] {
         try withChatDatabase { db in
+            if try Self.speakerTableExists(db: db), try !Self.hasSampleColumns(db: db) {
+                try Self.voiceTransaction(db: db) { try Self.createSpeakerTables(db: db) }
+            }
             let rows = try Self.voiceRows("""
                 SELECT id, title, start_time, saved_recording_path, raw_transcript, source FROM meetings
                 WHERE deleted_at IS NULL AND meeting_status NOT IN ('recording', 'processing')
@@ -242,7 +249,14 @@ extension DictationStore {
                     let observation = voices[label] ?? MeetingSpeakerObservation(key: label, centroid: nil, speechSeconds: 0)
                     let isVoiced = observation.centroid != nil && observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds
                     if let row = rows[label] {
-                        guard !row.hasVoice, isVoiced else { continue }
+                        guard isVoiced else { continue }
+                        if row.hasVoice {
+                            // An earlier scan heard this voice but stored no sample of it.
+                            if row.sample == nil, let sample = observation.sample {
+                                try Self.storeVoiceSample(sample, meetingID: meetingID, speakerKey: row.speakerKey, db: db)
+                            }
+                            continue
+                        }
                         try Self.attachObservedVoice(observation, meetingID: meetingID, now: now, db: db)
                         if let personID = row.personID, row.assignment == .manual || row.assignment == .confirmed {
                             try Self.storeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, personID: personID,
@@ -269,7 +283,7 @@ extension DictationStore {
         }
     }
 
-    /// Gives an existing row the voice a retried scan heard.
+    /// Gives an existing row the voice a retried scan heard, and where to hear it.
     private static func attachObservedVoice(
         _ observation: MeetingSpeakerObservation, meetingID: Int64, now: Date, db: OpaquePointer?
     ) throws {
@@ -279,6 +293,7 @@ extension DictationStore {
             WHERE meeting_id = ? AND speaker_key = ?
             """, [.blob(SpeakerVoiceVector.encode(centroid)), .real(observation.speechSeconds), .text(speakerEmbedder),
                   .real(now.timeIntervalSince1970), .integer(meetingID), .text(observation.key)], db: db)
+        try storeVoiceSample(observation.sample, meetingID: meetingID, speakerKey: observation.key, db: db)
     }
 
     /// Proposes again for every backfilled meeting against the voices enrolled now (after
@@ -306,21 +321,16 @@ extension DictationStore {
         try withChatDatabase { db in
             guard try Self.speakerTableExists(db: db) else { return [] }
             let meetings = try Self.voiceRows("""
-                SELECT DISTINCT m.id, m.title, m.start_time, m.saved_recording_path, m.raw_transcript, m.source
+                SELECT DISTINCT m.id, m.title, m.start_time, m.saved_recording_path
                 FROM \(Self.meetingSpeakersTable) s JOIN meetings m ON m.id = s.meeting_id
                 WHERE s.channel = ? AND m.deleted_at IS NULL AND s.person_id IS NOT NULL
                   AND s.assigned_by IN ('backfill', 'suggested', 'confirmed')
                 ORDER BY julianday(m.start_time), m.id
                 """, [.text(Self.mixChannel)], db: db) {
-                ($0.int(0), $0.text(1) ?? "", $0.text(2) ?? "", $0.text(3), $0.text(4) ?? "", $0.text(5) ?? "")
+                ($0.int(0), $0.text(1) ?? "", $0.text(2) ?? "", $0.text(3))
             }
-            return try meetings.flatMap { meetingID, title, start, recording, transcript, source in
-                let startDate = Self.backfillDate(start)
-                let lines = startDate.map {
-                    MeetingSpeakerAligner.timedLines(transcript: transcript,
-                                                     timelineStart: Self.timelineStart(startTime: $0, source: source))
-                } ?? []
-                return try Self.currentSpeakerRows(meetingID: meetingID, db: db).compactMap { row -> SpeakerBackfillProposal? in
+            return try meetings.flatMap { meetingID, title, start, recording in
+                try Self.currentSpeakerRows(meetingID: meetingID, db: db).compactMap { row -> SpeakerBackfillProposal? in
                     guard row.channel == Self.mixChannel, let personID = row.personID,
                           let assignment = row.assignment, [.backfill, .suggested, .confirmed].contains(assignment)
                     else { return nil }
@@ -329,9 +339,8 @@ extension DictationStore {
                         speakerKey: row.speakerKey, label: row.label, personID: personID, personName: row.personName,
                         score: row.score, kind: Self.backfillKind(key: row.speakerKey, score: row.score),
                         isChecked: assignment == .backfill, isApplied: assignment == .confirmed,
-                        speechSeconds: row.speechSeconds, recordingPath: recording,
-                        sampleOffset: lines.filter { row.lineRefs.contains($0.ref) }
-                            .max { $0.end - $0.offset < $1.end - $1.offset }?.offset
+                        speechSeconds: row.speechSeconds, hasVoice: row.hasVoice, recordingPath: recording,
+                        sample: row.sample
                     )
                 }
             }

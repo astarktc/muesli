@@ -6,11 +6,27 @@ public struct MeetingSpeakerObservation: Equatable, Sendable {
     public let key: String
     public let centroid: [Float]?
     public let speechSeconds: Double
+    /// Where in the meeting's saved recording this voice can be heard alone, when known
+    /// (`MeetingSpeakerAligner.voiceSample`). Stored only with a voice.
+    public let sample: SpeakerVoiceSample?
 
-    public init(key: String, centroid: [Float]?, speechSeconds: Double) {
+    public init(key: String, centroid: [Float]?, speechSeconds: Double, sample: SpeakerVoiceSample? = nil) {
         self.key = key
         self.centroid = centroid
         self.speechSeconds = speechSeconds
+        self.sample = sample
+    }
+}
+
+/// A stretch of a meeting's saved recording where one speaker's voice is heard: seconds from
+/// the recording's start, and its length.
+public struct SpeakerVoiceSample: Equatable, Sendable {
+    public let start: Double
+    public let seconds: Double
+
+    public init(start: Double, seconds: Double) {
+        self.start = start
+        self.seconds = seconds
     }
 }
 
