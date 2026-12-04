@@ -1,0 +1,500 @@
+import AVFoundation
+import MuesliCore
+import SwiftUI
+
+/// The backfill of past meetings (voiceprints patch, S4): runs in the background with progress,
+/// can be cancelled and picks up where it stopped (the store queues only meetings without
+/// speaker rows), then holds the review list. Nothing is named until accepted here.
+@MainActor
+@Observable
+final class MeetingSpeakerBackfillCenter {
+    static let shared = MeetingSpeakerBackfillCenter()
+
+    enum RunState: Equatable {
+        case idle
+        case running
+        case cancelling
+        case finished(cancelled: Bool)
+    }
+
+    private weak var controller: MuesliController?
+    private(set) var runState: RunState = .idle
+    private(set) var completed = 0
+    private(set) var total = 0
+    private(set) var currentFraction: Double = 0
+    private(set) var remaining = 0
+    private(set) var proposals: [SpeakerBackfillProposal] = []
+    private(set) var me: SpeakerSelfPerson?
+    private(set) var proposedMe: SpeakerSelfPerson?
+    /// Proposal ids ticked for "Accept all checked"; starts from the store's checked proposals.
+    var checked: Set<String> = []
+    var errorMessage: String?
+    private var task: Task<Void, Never>?
+    private var seenProposalIDs: Set<String> = []
+
+    var isRunning: Bool { runState == .running || runState == .cancelling }
+
+    func bind(_ controller: MuesliController) {
+        if self.controller == nil { self.controller = controller }
+    }
+
+    func reload() async {
+        guard let controller else { return }
+        me = await controller.selfPerson()
+        proposedMe = me == nil ? await controller.proposedSelfPerson() : nil
+        if !isRunning { remaining = (try? await controller.speakerBackfillQueue().count) ?? 0 }
+        do {
+            let loaded = try await controller.speakerBackfillReview()
+            for proposal in loaded where !seenProposalIDs.contains(proposal.id) || proposal.isApplied {
+                if proposal.isChecked, !proposal.isApplied { checked.insert(proposal.id) } else { checked.remove(proposal.id) }
+            }
+            seenProposalIDs = Set(loaded.filter { !$0.isApplied }.map(\.id))
+            checked.formIntersection(seenProposalIDs)
+            proposals = loaded
+        } catch {
+            errorMessage = "The review list couldn’t load. \(error.localizedDescription)"
+        }
+    }
+
+    func start() {
+        guard let controller, !isRunning else { return }
+        runState = .running
+        task = Task { [weak self] in
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleSystemSleepDisabled], reason: "Identifying speakers in past meetings"
+            )
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            var cancelled = false
+            do {
+                let queue = try await controller.speakerBackfillQueue()
+                self?.total = queue.count
+                self?.completed = 0
+                for meeting in queue {
+                    // Never compete with a live meeting for the diarizer.
+                    while controller.isMeetingRecording() {
+                        try await Task.sleep(for: .seconds(10))
+                    }
+                    self?.currentFraction = 0
+                    do {
+                        try await controller.backfillSpeakers(of: meeting) { fraction in
+                            await MainActor.run { self?.currentFraction = fraction }
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // One meeting (deleted, or busy re-transcribing meanwhile) never stops
+                        // the run; it stays queued for the next one.
+                        fputs("[speakers] backfill: meeting \(meeting.meetingID) skipped\n", stderr)
+                    }
+                    self?.completed += 1
+                    self?.remaining = max(0, queue.count - (self?.completed ?? 0))
+                    await self?.reload()
+                }
+            } catch is CancellationError {
+                cancelled = true
+            } catch {
+                self?.errorMessage = error.localizedDescription
+            }
+            self?.runState = .finished(cancelled: cancelled)
+            self?.task = nil
+            await self?.reload()
+        }
+    }
+
+    func cancel() {
+        guard runState == .running else { return }
+        runState = .cancelling
+        task?.cancel()
+    }
+
+    func chooseMe(_ personID: String) {
+        perform { try await $0.setSelfPerson(personID) }
+    }
+
+    /// Proposes again against the voices enrolled now: run after accepting one-on-ones.
+    func matchAgain() {
+        perform { try await $0.refreshSpeakerBackfillProposals() }
+    }
+
+    func accept(_ proposal: SpeakerBackfillProposal) {
+        perform { try await $0.acceptMeetingSpeakerProposal(meetingID: proposal.meetingID, speakerKey: proposal.speakerKey) }
+    }
+
+    func reject(_ proposal: SpeakerBackfillProposal) {
+        perform { try await $0.rejectSpeakerBackfillProposal(meetingID: proposal.meetingID, speakerKey: proposal.speakerKey) }
+    }
+
+    func undo(meetingID: Int64) {
+        perform { try await $0.undoSpeakerBackfill(meetingID: meetingID) }
+    }
+
+    func acceptAllChecked() {
+        let chosen = proposals.filter { checked.contains($0.id) && !$0.isApplied }
+        perform { controller in
+            var failures = 0
+            for proposal in chosen {
+                do {
+                    try await controller.acceptMeetingSpeakerProposal(meetingID: proposal.meetingID, speakerKey: proposal.speakerKey)
+                } catch {
+                    failures += 1
+                }
+            }
+            if failures > 0 {
+                throw NSError(domain: "MuesliSpeakerBackfill", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "\(failures) of \(chosen.count) couldn’t be accepted (a name that makes no label, or a meeting busy processing). Name those from the meeting’s Speakers list.",
+                ])
+            }
+        }
+    }
+
+    private func perform(_ action: @escaping (MuesliController) async throws -> Void) {
+        guard let controller else { return }
+        Task {
+            do {
+                try await action(controller)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            await reload()
+        }
+    }
+}
+
+/// Plays a few seconds of a speaker's voice from the saved recording.
+@MainActor
+final class VoiceSamplePlayer {
+    static let shared = VoiceSamplePlayer()
+    static let sampleSeconds: TimeInterval = 8
+    private var player: AVAudioPlayer?
+    private var stopTask: Task<Void, Never>?
+
+    func play(path: String, at offset: Double) {
+        stop()
+        guard let player = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)) else { return }
+        player.currentTime = max(0, min(offset, player.duration - 1))
+        player.play()
+        self.player = player
+        stopTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.sampleSeconds))
+            guard !Task.isCancelled else { return }
+            self?.stop()
+        }
+    }
+
+    func stop() {
+        stopTask?.cancel()
+        stopTask = nil
+        player?.stop()
+        player = nil
+    }
+}
+
+/// People → "Identify speakers in past meetings…".
+struct SpeakerBackfillEntry: View {
+    let controller: MuesliController
+    @State private var isPresented = false
+
+    var body: some View {
+        HStack(spacing: MuesliTheme.spacing12) {
+            Image(systemName: "person.wave.2").foregroundStyle(MuesliTheme.accentText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Speaker voices").font(MuesliTheme.headline())
+                Text("Name the speakers of past meetings from their saved recordings.")
+                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+            }
+            Spacer()
+            Button("Identify speakers in past meetings…") { isPresented = true }
+                .buttonStyle(.muesli(.secondary))
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(MuesliTheme.backgroundRaised))
+        .sheet(isPresented: $isPresented) {
+            SpeakerBackfillSheet(controller: controller)
+        }
+    }
+}
+
+struct SpeakerBackfillSheet: View {
+    let controller: MuesliController
+    @Environment(\.dismiss) private var dismiss
+    @State private var center = MeetingSpeakerBackfillCenter.shared
+    @State private var choosingMe = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text("Identify speakers in past meetings").font(MuesliTheme.title3())
+            meSection
+            Divider()
+            runSection
+            Divider()
+            reviewSection
+            HStack {
+                if let error = center.errorMessage {
+                    Text(error).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.recording)
+                        .onTapGesture { center.errorMessage = nil }
+                }
+                Spacer()
+                Button("Close") { VoiceSamplePlayer.shared.stop(); dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(MuesliTheme.spacing16)
+        .frame(width: 640, height: 620)
+        .task {
+            center.bind(controller)
+            await center.reload()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakersDidChange)) { _ in
+            Task { await center.reload() }
+        }
+        .sheet(isPresented: $choosingMe) {
+            SpeakerSelfPicker(controller: controller) { center.chooseMe($0) }
+        }
+    }
+
+    @ViewBuilder
+    private var meSection: some View {
+        HStack {
+            if let me = center.me {
+                Text("You are \(me.displayName).").font(MuesliTheme.callout())
+                Button("Change…") { choosingMe = true }.buttonStyle(.link)
+            } else if let proposed = center.proposedMe {
+                Text("Are you \(proposed.displayName)? (on \(proposed.meetingCount) invites)").font(MuesliTheme.callout())
+                Button("Yes, that’s me") { center.chooseMe(proposed.personID) }
+                Button("Choose…") { choosingMe = true }
+            } else {
+                Text("Choose which person in People is you.").font(MuesliTheme.callout())
+                Button("Choose…") { choosingMe = true }
+            }
+            Spacer()
+        }
+        .controlSize(.small)
+        Text("One-on-ones and your own voice are proposed from knowing who you are.")
+            .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+    }
+
+    @ViewBuilder
+    private var runSection: some View {
+        switch center.runState {
+        case .running, .cancelling:
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: center.total == 0 ? 0
+                    : (Double(center.completed) + center.currentFraction) / Double(center.total))
+                HStack {
+                    Text("Meeting \(min(center.completed + 1, center.total)) of \(center.total) · \(Int(center.currentFraction * 100))%")
+                        .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+                    Spacer()
+                    Button(center.runState == .cancelling ? "Stopping…" : "Cancel") { center.cancel() }
+                        .disabled(center.runState == .cancelling)
+                        .controlSize(.small)
+                }
+                Text("Runs in the background: you can close this window. Start again later to pick up where it stopped.")
+                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+            }
+        case .idle, .finished:
+            HStack {
+                Text(center.remaining == 0
+                     ? "Every past meeting with a saved recording has been scanned."
+                     : "\(center.remaining) past meetings with a saved recording to scan for voices.")
+                    .font(MuesliTheme.callout())
+                Spacer()
+                Button(center.runState == .finished(cancelled: true) ? "Resume" : "Start") { center.start() }
+                    .disabled(center.remaining == 0)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private var pending: [SpeakerBackfillProposal] { center.proposals.filter { !$0.isApplied } }
+
+    private func group(_ kinds: Set<SpeakerBackfillProposal.Kind>) -> [SpeakerBackfillProposal] {
+        pending.filter { kinds.contains($0.kind) }
+    }
+
+    @ViewBuilder
+    private var reviewSection: some View {
+        HStack {
+            Text("Review").font(MuesliTheme.headline())
+            Spacer()
+            Button("Match again") { center.matchAgain() }
+                .help("Propose again against the voices enrolled now, after accepting one-on-ones.")
+            Button("Accept all checked (\(center.checked.count))") { center.acceptAllChecked() }
+                .disabled(center.checked.isEmpty)
+                .keyboardShortcut(.defaultAction)
+        }
+        .controlSize(.small)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                section("One-on-ones", group([.oneOnOne]))
+                section("Your voice", group([.ownVoice, .ownVoiceInRoom]))
+                section("Voice matches", group([.voiceMatch]))
+                appliedSection
+                if center.proposals.isEmpty {
+                    Text("Nothing to review yet.").font(MuesliTheme.callout()).foregroundStyle(MuesliTheme.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ title: String, _ rows: [SpeakerBackfillProposal]) -> some View {
+        if !rows.isEmpty {
+            Text("\(title) (\(rows.count))").font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+                .padding(.top, 6)
+            ForEach(rows) { proposal in row(proposal) }
+        }
+    }
+
+    private func row(_ proposal: SpeakerBackfillProposal) -> some View {
+        HStack(spacing: MuesliTheme.spacing8) {
+            Toggle("", isOn: Binding(
+                get: { center.checked.contains(proposal.id) },
+                set: { if $0 { center.checked.insert(proposal.id) } else { center.checked.remove(proposal.id) } }
+            ))
+            .labelsHidden()
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(proposal.label) → \(Self.target(proposal))").font(MuesliTheme.callout())
+                Text(Self.detail(proposal)).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            playButton(proposal)
+            Button("Accept") { center.accept(proposal) }
+            Button("Reject") { center.reject(proposal) }
+        }
+        .controlSize(.small)
+    }
+
+    @ViewBuilder
+    private func playButton(_ proposal: SpeakerBackfillProposal) -> some View {
+        if let path = proposal.recordingPath, let offset = proposal.sampleOffset, FileManager.default.fileExists(atPath: path) {
+            Button { VoiceSamplePlayer.shared.play(path: path, at: offset) } label: { Image(systemName: "play.circle") }
+                .buttonStyle(.plain)
+                .help("Play \(Int(VoiceSamplePlayer.sampleSeconds)) s of this voice")
+        }
+    }
+
+    @ViewBuilder
+    private var appliedSection: some View {
+        let applied = center.proposals.filter(\.isApplied)
+        if !applied.isEmpty {
+            let meetings = Dictionary(grouping: applied, by: \.meetingID)
+                .sorted { ($0.value.first?.meetingStart ?? .distantPast) < ($1.value.first?.meetingStart ?? .distantPast) }
+            Text("Applied (\(applied.count))").font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+                .padding(.top, 6)
+            ForEach(meetings, id: \.key) { meetingID, rows in
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(rows.map { "\($0.speakerKey) → \(Self.target($0))" }.joined(separator: ", "))
+                            .font(MuesliTheme.callout()).lineLimit(1)
+                        Text(Self.meetingLine(rows[0])).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+                    }
+                    Spacer()
+                    Button("Undo") { center.undo(meetingID: meetingID) }
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private static func target(_ proposal: SpeakerBackfillProposal) -> String {
+        switch proposal.kind {
+        case .ownVoice: return "your voice"
+        case .ownVoiceInRoom: return "You"
+        case .oneOnOne, .voiceMatch: return proposal.personName ?? "?"
+        }
+    }
+
+    private static func meetingLine(_ proposal: SpeakerBackfillProposal) -> String {
+        let date = proposal.meetingStart?.formatted(date: .abbreviated, time: .shortened) ?? ""
+        return [date, proposal.meetingTitle].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private static func detail(_ proposal: SpeakerBackfillProposal) -> String {
+        var parts = [meetingLine(proposal)]
+        if let talk = MeetingSpeakersButton.talkTime(proposal.speechSeconds) { parts.append(talk) }
+        if let score = proposal.score { parts.append(String(format: "match %.2f", score)) }
+        if proposal.kind == .oneOnOne { parts.append("one-on-one invite") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Chooses which person in People is you.
+struct SpeakerSelfPicker: View {
+    let controller: MuesliController
+    let onChoose: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var people: [MeetingParticipantDraft] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text("Which person is you?").font(MuesliTheme.title3())
+            TextField("Search people", text: $query).textFieldStyle(.roundedBorder)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(people, id: \.participantIdentifier) { person in
+                        Button {
+                            if let id = person.personID { onChoose(id) }
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(person.displayName).font(MuesliTheme.callout())
+                                if let email = person.emailAddress {
+                                    Text(email).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(height: 260)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(MuesliTheme.spacing16)
+        .frame(width: 380)
+        .task(id: query) {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            people = (try? await controller.globalSearchWorker.people(matching: query)) ?? []
+        }
+    }
+}
+
+/// On a person in People: "This is you", or a button to make them you (voiceprints patch).
+struct SpeakerSelfBadge: View {
+    let controller: MuesliController
+    let personID: String
+    @State private var isMe = false
+
+    var body: some View {
+        Group {
+            if isMe {
+                Label("This is you", systemImage: "person.fill.checkmark")
+                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+            } else {
+                Button("This is me") {
+                    Task {
+                        try? await controller.setSelfPerson(personID)
+                        await load()
+                    }
+                }
+                .buttonStyle(.muesli(.quiet))
+                .help("Your voice turns in-room speakers into “You”, and you are never matched as a remote speaker.")
+            }
+        }
+        .task(id: personID) { await load() }
+    }
+
+    private func load() async {
+        isMe = await controller.selfPerson()?.personID == personID
+    }
+}

@@ -25,4 +25,35 @@ enum MeetingSpeakerCapture {
             }
             .sorted { (MeetingSpeakerLabels.systemSpeakerNumber($0.key) ?? .max) < (MeetingSpeakerLabels.systemSpeakerNumber($1.key) ?? .max) }
     }
+
+    /// The backfill's speakers of a past meeting: each voice label of its live transcript the
+    /// saved recording's diarization aligns to one cluster, with that cluster's voice and
+    /// speech. Labels that align to no cluster get no observation.
+    static func backfillObservations(
+        transcript: String,
+        timelineStart: Date,
+        segments: [TimedSpeakerSegment],
+        centroids: [String: [Float]]
+    ) -> [MeetingSpeakerObservation] {
+        var seconds: [String: Double] = [:]
+        for segment in segments {
+            seconds[segment.speakerId, default: 0] += Double(max(0, segment.durationSeconds))
+        }
+        let matches = MeetingSpeakerAligner.align(
+            transcript: transcript,
+            timelineStart: timelineStart,
+            segments: segments.map {
+                .init(cluster: $0.speakerId, start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds))
+            }
+        )
+        return matches.keys.sorted().compactMap { label in
+            guard let cluster = matches[label]?.cluster else { return nil }
+            let speech = seconds[cluster] ?? 0
+            return MeetingSpeakerObservation(
+                key: label,
+                centroid: speech >= VoiceprintExemplars.minimumSpeechSeconds ? centroids[cluster] : nil,
+                speechSeconds: speech
+            )
+        }
+    }
 }

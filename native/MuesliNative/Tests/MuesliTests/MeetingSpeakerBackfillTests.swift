@@ -1,0 +1,300 @@
+import Foundation
+@testable import MuesliCore
+import Testing
+
+/// The backfill over past meetings' saved recordings: align the diarized mix to the labels the
+/// live transcript already has, then propose names for review. Transcripts, times and vectors
+/// are synthetic.
+@Suite("Meeting speaker aligner")
+struct MeetingSpeakerAlignerTests {
+    private static let utc = TimeZone(identifier: "UTC")!
+
+    /// 10:00:00 UTC on 2026-04-01.
+    private static let start = Date(timeIntervalSince1970: 1_775_037_600)
+
+    private func segment(_ cluster: String, _ start: Double, _ end: Double) -> MeetingSpeakerAligner.Segment {
+        .init(cluster: cluster, start: start, end: end)
+    }
+
+    @Test("each label takes the cluster that speaks during its lines; unattributed lines only bound the others")
+    func alignsByOverlap() {
+        let transcript = """
+        [10:00:00] You: Morning.
+        [10:00:10] Speaker 1: Hello, long answer.
+        [10:00:30] You: Right.
+        [10:00:40] Others: (unattributed)
+        [10:00:50] Speaker 1: More.
+        """
+        // A is the microphone voice, B the remote one; B also speaks under the Others line.
+        let segments = [segment("A", 0, 9), segment("B", 10, 29), segment("A", 30, 39),
+                        segment("B", 40, 48), segment("B", 50, 70)]
+        let matches = MeetingSpeakerAligner.align(transcript: transcript, timelineStart: Self.start,
+                                                  segments: segments, timeZone: Self.utc)
+        #expect(matches == [
+            "You": .init(cluster: "A", overlapSeconds: 18),
+            // 10–29 and 50–70: the last line runs at most a minute.
+            "Speaker 1": .init(cluster: "B", overlapSeconds: 39),
+        ])
+    }
+
+    @Test("line times count from the meeting's start on the wall clock, across midnight")
+    func acrossMidnight() {
+        let start = Self.start.addingTimeInterval(14 * 3600 - 10) // 23:59:50
+        let transcript = "[23:59:55] Speaker 1: Before midnight.\n[00:00:20] Speaker 2: After midnight."
+        let segments = [segment("x", 5, 29), segment("y", 30, 50)]
+        let matches = MeetingSpeakerAligner.align(transcript: transcript, timelineStart: start,
+                                                  segments: segments, timeZone: Self.utc)
+        #expect(matches["Speaker 1"]?.cluster == "x")
+        #expect(matches["Speaker 2"]?.cluster == "y")
+    }
+
+    @Test("a label split between two clusters, or sharing its cluster with another label, gets none")
+    func ambiguousLabelsGetNoCluster() {
+        let transcript = """
+        [10:00:00] Speaker 1: Half one voice, half another.
+        [10:00:20] Speaker 2: Mine.
+        [10:00:40] Speaker 3: Also the diarizer's same cluster as two.
+        [10:01:00] Others: end
+        """
+        let segments = [segment("p", 0, 10), segment("q", 10, 20), segment("r", 20, 40), segment("r", 40, 58)]
+        let matches = MeetingSpeakerAligner.align(transcript: transcript, timelineStart: Self.start,
+                                                  segments: segments, timeZone: Self.utc)
+        #expect(matches["Speaker 1"] == nil, "10 s of p and 10 s of q: no majority")
+        #expect(matches["Speaker 2"] == nil && matches["Speaker 3"] == nil,
+                "r is half Speaker 2 and half Speaker 3, so its voice is neither's")
+    }
+}
+
+@Suite("Speaker backfill one-on-one bootstrap")
+struct SpeakerBackfillOneOnOneTests {
+    @Test("one invitee besides you and one remote speaker label propose that invitee")
+    func proposesTheOtherPerson() {
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["me", "ada"], selfPersonID: "me", labels: ["You", "Speaker 1", "Others"]) == "ada")
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["ada", "ada"], selfPersonID: "me", labels: ["Speaker 1"]) == "ada",
+                "an invite that lists only the other person is still one-on-one")
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["me", "ada"], selfPersonID: "me", labels: ["Speaker 1", "Local speaker 1", "Local speaker 2"]) == "ada",
+                "in-room speakers on the microphone are not remote")
+    }
+
+    @Test("more invitees, more remote labels, or no remote label propose nobody")
+    func otherwiseNobody() {
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["me", "ada", "grace"], selfPersonID: "me", labels: ["Speaker 1"]) == nil)
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["me", "ada"], selfPersonID: "me", labels: ["Speaker 1", "Speaker 2"]) == nil)
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["me", "ada"], selfPersonID: "me", labels: ["You", "Others"]) == nil)
+        #expect(SpeakerBackfillPolicy.oneOnOnePerson(
+            attendees: ["me"], selfPersonID: "me", labels: ["Speaker 1"]) == nil)
+    }
+}
+
+@Suite("Speaker backfill voice proposals")
+struct SpeakerBackfillVoiceProposalTests {
+    private let people = [
+        SpeakerVoiceprintMatcher.Person(personID: "ada", exemplars: [SpeakerVoiceprintMatcherTests.voice(0)]),
+        SpeakerVoiceprintMatcher.Person(personID: "grace", exemplars: [SpeakerVoiceprintMatcherTests.voice(1)]),
+    ]
+
+    private func proposal(_ similarity: Float, _ field: SpeakerVoiceprintMatcher.Field = .attendees) -> SpeakerBackfillPolicy.VoiceProposal? {
+        SpeakerBackfillPolicy.voiceProposal(
+            centroid: SpeakerVoiceprintMatcherTests.voice(0, similarity), people: people, field: field)
+    }
+
+    @Test("a match that would name a live speaker is proposed checked")
+    func strongIsChecked() {
+        #expect(proposal(0.70) == .init(personID: "ada", score: SpeakerVoiceprintMatcherTests.similarity(0.70), isChecked: true))
+        #expect(proposal(0.80, .everyone)?.isChecked == true)
+    }
+
+    @Test("weaker matches are offered unchecked, down to the mix's lower floor")
+    func weakerIsUnchecked() {
+        #expect(proposal(0.60)?.isChecked == false)
+        #expect(proposal(0.70, .everyone)?.isChecked == false)
+        #expect(proposal(0.45) == .init(personID: "ada", score: SpeakerVoiceprintMatcherTests.similarity(0.45), isChecked: false),
+                "0.45 is no live suggestion, but a saved mix scores lower")
+        #expect(proposal(0.35) == nil)
+    }
+}
+
+/// The backfill's store side: which meetings it takes, the rows and proposals it writes, and
+/// review (accept, reject, undo per meeting). Nothing is named without an accept.
+@Suite("Speaker backfill store", .serialized)
+struct SpeakerBackfillStoreTests {
+    private typealias Voice = SpeakerVoiceprintMatcherTests
+
+    private static let oneOnOne = """
+    [10:00:00] You: Morning, Ada.
+    [10:00:04] Speaker 1: Morning.
+    [10:00:09] Others: (crosstalk)
+    [10:00:12] Speaker 1: Shall we?
+    """
+
+    private func makeStore() throws -> DictationStore {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-backfill-\(UUID().uuidString).db")
+        let store = DictationStore(databaseURL: url)
+        try store.migrateIfNeeded()
+        return store
+    }
+
+    private func makeMeeting(
+        _ store: DictationStore, transcript: String, recording: String? = "/tmp/synthetic-recording.wav",
+        invite: [(String, String)] = []
+    ) throws -> Int64 {
+        let start = Date(timeIntervalSince1970: 1_775_037_600)
+        let id = try store.insertMeeting(
+            title: "Synthetic", calendarEventID: nil, startTime: start, endTime: start.addingTimeInterval(60),
+            rawTranscript: transcript, formattedNotes: "", micAudioPath: nil, systemAudioPath: nil,
+            savedRecordingPath: recording
+        )
+        if !invite.isEmpty {
+            try store.attachCalendarMeetingParticipants(meetingID: id, participants: invite.map { name, email in
+                MeetingParticipantDraft(participantIdentifier: "email:\(email)", displayName: name, emailAddress: email)
+            })
+        }
+        return id
+    }
+
+    private func person(_ store: DictationStore, _ meetingID: Int64, _ name: String) throws -> String {
+        try #require(store.meetingSpeakerPeople(meetingID: meetingID).first { $0.displayName == name }?.personID)
+    }
+
+    private static let me = ("Alex Example", "alex@example.test")
+    private static let ada = ("Ada Lovelace", "ada@example.test")
+    private static let grace = ("Grace Hopper", "grace@example.test")
+
+    /// A one-on-one with Ada, you set as yourself, its speakers recorded from the saved mix.
+    private func backfilledOneOnOne(_ store: DictationStore, adaVoice: [Float] = Voice.voice(0)) throws -> (Int64, me: String, ada: String) {
+        let meetingID = try makeMeeting(store, transcript: Self.oneOnOne, invite: [Self.me, Self.ada])
+        let me = try person(store, meetingID, Self.me.0)
+        try store.setSelfPerson(me)
+        try store.recordBackfillSpeakers(meetingID: meetingID, observations: [
+            MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20),
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: adaVoice, speechSeconds: 30),
+        ])
+        return (meetingID, me, try person(store, meetingID, Self.ada.0))
+    }
+
+    private func proposal(_ store: DictationStore, _ meetingID: Int64, _ key: String) throws -> SpeakerBackfillProposal? {
+        try store.speakerBackfillReview().first { $0.meetingID == meetingID && $0.speakerKey == key }
+    }
+
+    @Test("the queue takes meetings with a recording and generic labels; no recording, names, rows or deletion keep one out")
+    func queue() throws {
+        let store = try makeStore()
+        let eligible = try makeMeeting(store, transcript: Self.oneOnOne)
+        let inRoom = try makeMeeting(store, transcript: "[10:00:00] Local speaker 1: Hi.\n[10:00:03] Local speaker 2: Hello.")
+        _ = try makeMeeting(store, transcript: Self.oneOnOne, recording: nil)
+        _ = try makeMeeting(store, transcript: "[10:00:00] You: Hi.\n[10:00:02] Others: Hello.")
+        _ = try makeMeeting(store, transcript: Self.oneOnOne + "\n[10:00:20] Ada Lovelace: Named already.")
+        let deleted = try makeMeeting(store, transcript: Self.oneOnOne)
+        try store.deleteMeeting(id: deleted)
+        let voiced = try makeMeeting(store, transcript: Self.oneOnOne)
+        _ = try store.recordMeetingSpeakers(meetingID: voiced, transcript: Self.oneOnOne, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: nil, speechSeconds: 3),
+        ])
+
+        #expect(try store.speakerBackfillQueue().map(\.meetingID) == [eligible, inRoom])
+        try store.recordBackfillSpeakers(meetingID: eligible, observations: [])
+        #expect(try store.speakerBackfillQueue().map(\.meetingID) == [inRoom], "a processed meeting is not taken again")
+    }
+
+    @Test("a one-on-one proposes its other invitee, checked, and your own voice; nothing changes until accepted")
+    func oneOnOneProposal() throws {
+        let store = try makeStore()
+        let (meetingID, me, ada) = try backfilledOneOnOne(store)
+        let review = try store.speakerBackfillReview()
+        #expect(review.map(\.speakerKey) == ["Speaker 1", "You"])
+        #expect(review.map(\.personID) == [ada, me])
+        #expect(review.map(\.kind) == [.oneOnOne, .ownVoice])
+        #expect(review.allSatisfy { $0.isChecked })
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.oneOnOne)
+        #expect(try store.voiceprintCount(personID: ada) == 0)
+    }
+
+    @Test("accepting names the speaker's lines and enrols the voice; undo for the meeting puts both back")
+    func acceptAndUndo() throws {
+        let store = try makeStore()
+        let (meetingID, me, ada) = try backfilledOneOnOne(store)
+        try store.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: "Speaker 1")
+        try store.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: "You")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == """
+        [10:00:00] You: Morning, Ada.
+        [10:00:04] Ada Lovelace: Morning.
+        [10:00:09] Others: (crosstalk)
+        [10:00:12] Ada Lovelace: Shall we?
+        """)
+        #expect(try store.voiceprintCount(personID: ada) == 1)
+        #expect(try store.voiceprintCount(personID: me) == 1)
+        #expect(try store.speakerBackfillReview().allSatisfy { $0.isApplied })
+
+        try store.undoSpeakerBackfill(meetingID: meetingID)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.oneOnOne)
+        #expect(try store.voiceprintCount(personID: ada) == 0)
+        #expect(try store.voiceprintCount(personID: me) == 0)
+        let back = try #require(try proposal(store, meetingID, "Speaker 1"))
+        #expect(!back.isApplied && !back.isChecked && back.personID == ada, "undone proposals return unchecked")
+    }
+
+    @Test("matching again after the one-on-ones proposes strong matches checked and weaker ones unchecked; a rejection stays")
+    func phaseTwo() throws {
+        let store = try makeStore()
+        let invited = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.",
+                                      invite: [Self.me, Self.ada, Self.grace])
+        let uninvited = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.")
+        try store.recordBackfillSpeakers(meetingID: invited, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0, 0.9), speechSeconds: 30),
+        ])
+        try store.recordBackfillSpeakers(meetingID: uninvited, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0, 0.7), speechSeconds: 30),
+        ])
+        #expect(try store.speakerBackfillReview().isEmpty, "no voices are enrolled yet")
+
+        let (oneOnOne, _, ada) = try backfilledOneOnOne(store)
+        try store.acceptMeetingSpeakerProposal(meetingID: oneOnOne, speakerKey: "Speaker 1")
+        try store.refreshSpeakerBackfillProposals()
+        let strong = try #require(try proposal(store, invited, "Speaker 1"))
+        let weak = try #require(try proposal(store, uninvited, "Speaker 1"))
+        #expect(strong.personID == ada && strong.kind == .voiceMatch && strong.isChecked)
+        #expect(weak.personID == ada && !weak.isChecked, "0.70 without an invite is under the open field's 0.75")
+        #expect(try store.meeting(id: invited)?.rawTranscript.contains("Ada") == false)
+
+        try store.rejectSpeakerBackfillProposal(meetingID: uninvited, speakerKey: "Speaker 1")
+        try store.refreshSpeakerBackfillProposals()
+        #expect(try proposal(store, uninvited, "Speaker 1") == nil)
+    }
+
+    @Test("an in-room speaker of a past meeting who sounds like you is proposed as You")
+    func inRoomOwnVoice() throws {
+        let store = try makeStore()
+        let (oneOnOne, me, _) = try backfilledOneOnOne(store)
+        try store.acceptMeetingSpeakerProposal(meetingID: oneOnOne, speakerKey: "You")
+        let room = try makeMeeting(store, transcript: "[10:00:00] Local speaker 1: Me.\n[10:00:04] Local speaker 2: Partner.")
+        try store.recordBackfillSpeakers(meetingID: room, observations: [
+            MeetingSpeakerObservation(key: "Local speaker 1", centroid: Voice.voice(3, 0.9), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Local speaker 2", centroid: Voice.voice(4), speechSeconds: 30),
+        ])
+        let mine = try #require(try proposal(store, room, "Local speaker 1"))
+        #expect(mine.personID == me && mine.kind == .ownVoiceInRoom && mine.isChecked)
+        #expect(try proposal(store, room, "Local speaker 2") == nil)
+
+        try store.acceptMeetingSpeakerProposal(meetingID: room, speakerKey: "Local speaker 1")
+        #expect(try store.meeting(id: room)?.rawTranscript == "[10:00:00] You: Me.\n[10:00:04] Local speaker 2: Partner.")
+    }
+
+    @Test("you are proposed as the person on the most invites, until you choose")
+    func selfPerson() throws {
+        let store = try makeStore()
+        #expect(try store.selfPerson() == nil)
+        let first = try makeMeeting(store, transcript: "", invite: [Self.me, Self.ada])
+        _ = try makeMeeting(store, transcript: "", invite: [Self.me, Self.grace])
+        let me = try person(store, first, Self.me.0)
+        #expect(try store.proposedSelfPerson()?.personID == me)
+        let ada = try person(store, first, Self.ada.0)
+        try store.setSelfPerson(ada)
+        #expect(try store.selfPerson()?.personID == ada)
+    }
+}

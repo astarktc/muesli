@@ -47,13 +47,20 @@ final class MeetingSpeakerNamingModel {
     /// Confirms an automatic name, or accepts a suggestion under the person's name label (the
     /// naming sheet opens when the name makes no label).
     func confirm(_ speaker: MeetingSpeaker) {
-        let label = speaker.assignment == .auto ? speaker.label
-            : speaker.personName.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:))
-        guard let label else {
-            name(label: speaker.label, timestamp: speaker.lineTimes.first)
+        if speaker.isProposal {
+            Task {
+                do {
+                    try await controller.acceptMeetingSpeakerProposal(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey)
+                } catch MeetingSpeakerNamingError.invalidName {
+                    name(label: speaker.label, timestamp: speaker.lineTimes.first)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+                await reload()
+            }
             return
         }
-        perform { try await $0.confirmMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, nameLabel: label) }
+        perform { try await $0.confirmMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, nameLabel: speaker.label) }
     }
 
     func unname(_ speaker: MeetingSpeaker) {
@@ -108,7 +115,7 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
                     Divider()
                     Button("Forget \(speaker.personName ?? label)'s Voice…") { model.askToForgetVoice(of: speaker) }
                 } else {
-                    if let speaker, speaker.assignment == .suggested, let person = speaker.personName {
+                    if let speaker, speaker.isProposal, let person = speaker.personName {
                         Button("This Is \(person)") { model.confirm(speaker) }
                         Button("Not \(person)") { model.unname(speaker) }
                         Divider()
@@ -370,7 +377,7 @@ struct MeetingSpeakersButton: View {
     }
 
     private var pending: Int {
-        model.speakers.filter { $0.assignment == .auto || $0.assignment == .suggested }.count
+        model.speakers.filter { $0.assignment == .auto || $0.isProposal }.count
     }
 
     var body: some View {
@@ -427,7 +434,7 @@ struct MeetingSpeakersButton: View {
             case .auto:
                 Button("Confirm") { model.confirm(speaker) }
                 Button("Undo") { model.unname(speaker) }
-            case .suggested:
+            case .suggested, .backfill:
                 Button("Accept") { model.confirm(speaker) }
                 Button("Reject") { model.unname(speaker) }
             case .manual, .confirmed:
@@ -449,10 +456,10 @@ struct MeetingSpeakersButton: View {
     private func detail(_ speaker: MeetingSpeaker) -> String {
         var parts = [speaker.speakerKey == speaker.label ? nil : speaker.speakerKey,
                      Self.talkTime(speaker.speechSeconds)].compactMap { $0 }
-        if speaker.assignment == .suggested, let person = speaker.personName {
+        if speaker.isProposal, let person = speaker.personName {
             parts.append("sounds like \(person)")
         }
-        if let score = speaker.score, speaker.assignment == .auto || speaker.assignment == .suggested {
+        if let score = speaker.score, speaker.assignment == .auto || speaker.isProposal {
             parts.append(String(format: "match %.2f", score))
         }
         if !speaker.hasVoice { parts.append("too little speech for a voice") }

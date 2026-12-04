@@ -188,20 +188,40 @@ public enum SpeakerVoiceprintMatcher {
         exemplars.compactMap { SpeakerVoiceVector.cosineSimilarity(centroid, $0) }.max()
     }
 
+    /// The bars a decision is held to.
+    public struct Thresholds: Equatable, Sendable {
+        public let auto: Float
+        public let openFieldAuto: Float
+        public let margin: Float
+        public let suggestion: Float
+
+        public init(auto: Float, openFieldAuto: Float, margin: Float, suggestion: Float) {
+            self.auto = auto
+            self.openFieldAuto = openFieldAuto
+            self.margin = margin
+            self.suggestion = suggestion
+        }
+
+        /// A live meeting's system-audio speakers at stop.
+        public static let live = Thresholds(
+            auto: autoThreshold, openFieldAuto: openFieldAutoThreshold, margin: minimumMargin, suggestion: suggestionThreshold
+        )
+    }
+
     /// The decision for one speaker. Each speaker is matched on its own, so a person the
     /// diarizer split into two clusters can name both.
     public static func decide(
-        centroid: [Float], people: [Person], field: Field
+        centroid: [Float], people: [Person], field: Field, thresholds: Thresholds = .live
     ) -> Decision? {
         guard SpeakerVoiceVector.isUsable(centroid) else { return nil }
         let scored = people
             .compactMap { person in score(centroid, exemplars: person.exemplars).map { (person.personID, $0) } }
             .sorted { $0.1 > $1.1 }
         guard let best = scored.first else { return nil }
-        let threshold = field == .attendees ? autoThreshold : openFieldAutoThreshold
+        let threshold = field == .attendees ? thresholds.auto : thresholds.openFieldAuto
         let lead = best.1 - (scored.dropFirst().first?.1 ?? -1)
-        if best.1 >= threshold, lead >= minimumMargin { return .auto(personID: best.0, score: best.1) }
-        if best.1 >= suggestionThreshold { return .suggestion(personID: best.0, score: best.1) }
+        if best.1 >= threshold, lead >= thresholds.margin { return .auto(personID: best.0, score: best.1) }
+        if best.1 >= thresholds.suggestion { return .suggestion(personID: best.0, score: best.1) }
         return nil
     }
 }

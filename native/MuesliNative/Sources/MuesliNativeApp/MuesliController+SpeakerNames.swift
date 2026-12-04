@@ -46,6 +46,13 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
+    /// Accepts a suggestion or a backfill proposal under the person's name ("You" for you).
+    func acceptMeetingSpeakerProposal(meetingID: Int64, speakerKey: String) async throws {
+        try await onSpeakerStore { try $0.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: speakerKey) }
+        NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meetingID)
+        speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
+    }
+
     /// Undoes an automatic name or rejects a suggestion (the person is not offered again for
     /// this speaker), or removes a name given by hand.
     func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String) async throws {

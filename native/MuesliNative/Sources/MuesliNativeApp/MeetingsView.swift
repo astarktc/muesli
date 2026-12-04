@@ -1110,6 +1110,7 @@ private struct MeetingPeopleDirectory: View {
                 }.buttonStyle(.muesli(.quiet))
                 Text(selected.displayName).font(MuesliTheme.title2())
                 if let email = selected.emailAddress { Text(email).foregroundStyle(MuesliTheme.textSecondary) }
+                if let personID = selected.personID { SpeakerSelfBadge(controller: controller, personID: personID) }
                 if meetings.isEmpty { Text("No meetings found.").foregroundStyle(MuesliTheme.textSecondary) }
                 ForEach(meetings) { meeting in
                     Button {
@@ -1133,6 +1134,7 @@ private struct MeetingPeopleDirectory: View {
             } else {
                 TextField("Search people…", text: $query)
                     .textFieldStyle(.roundedBorder).accessibilityLabel("Search people")
+                SpeakerBackfillEntry(controller: controller)
                 if !duplicates.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Possible duplicates", systemImage: "person.2.fill")
