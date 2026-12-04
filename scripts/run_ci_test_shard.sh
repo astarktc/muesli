@@ -278,6 +278,7 @@ case "${shard}" in
       TranscriptFormatterTests
       TranscriptReconcilerTests
       SpeakerAttributionTests
+      MeetingSpeakerNamingTests
       MeetingSummaryBackendTests
       MeetingResummarizationPolicyTests
       MeetingTemplateResolutionTests
