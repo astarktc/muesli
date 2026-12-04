@@ -58,26 +58,67 @@ struct MeetingVoiceprintStoreTests {
         #expect(speakers.allSatisfy { $0.channel == "system" && $0.assignment == nil })
     }
 
-    @Test("a resumed meeting numbers its new speakers on from the earlier ones")
+    @Test("a resumed meeting numbers its new call and in-room speakers on from the earlier ones, which keep their names")
     func resumeNumbersOn() throws {
         let store = try makeStore()
-        let prior = "[09:00:00] Speaker 1: Before.\n[09:00:03] Speaker 2: Also before."
-        let meetingID = try makeMeeting(store, transcript: prior)
+        let meetingID = try makeMeeting(store)
+        // The first session: two in-room speakers, the first named by hand.
+        let room = "[09:00:00] Local speaker 1: Before.\n[09:00:03] Local speaker 2: Also before."
+        let first = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: room, channel: "mic", observations: [
+            MeetingSpeakerObservation(key: "Local speaker 1", centroid: Self.voice(0), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Local speaker 2", centroid: Self.voice(1), speechSeconds: 30),
+        ])
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: first + "\n[09:00:06] Speaker 1: From the call.")
+        let ada = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Local speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        let prior = try #require(try store.meeting(id: meetingID)?.rawTranscript)
+        #expect(prior == "[09:00:00] Ada Lovelace: Before.\n[09:00:03] Local speaker 2: Also before.\n[09:00:06] Speaker 1: From the call.")
+
+        // The resumed session numbers its speakers from 1 again, on both channels.
         try store.updateMeetingStatus(id: meetingID, status: .processing)
-        let saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: """
+        var saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: """
             [10:00:02] Speaker 1: After one.
             [10:00:05] Speaker 2: After two.
+            [10:00:07] Local speaker 1: Room after.
+            [10:00:09] Local speaker 2: Room after, too.
             """, observations: [
                 MeetingSpeakerObservation(key: "Speaker 1", centroid: nil, speechSeconds: 3),
                 MeetingSpeakerObservation(key: "Speaker 2", centroid: nil, speechSeconds: 3),
             ])
-        #expect(saved == "[10:00:02] Speaker 3: After one.\n[10:00:05] Speaker 4: After two.")
+        saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: saved, channel: "mic", observations: [
+            MeetingSpeakerObservation(key: "Local speaker 1", centroid: Self.voice(2), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Local speaker 2", centroid: Self.voice(3), speechSeconds: 30),
+        ])
+        #expect(saved == """
+            [10:00:02] Speaker 2: After one.
+            [10:00:05] Speaker 3: After two.
+            [10:00:07] Local speaker 3: Room after.
+            [10:00:09] Local speaker 4: Room after, too.
+            """)
         // Saved after the earlier sessions' transcript, as a resume does.
         try store.updateMeetingTranscript(id: meetingID, rawTranscript: prior + "\n\n— Resumed —\n\n" + saved)
         try store.updateMeetingStatus(id: meetingID, status: .completed)
         let rows = try store.meetingSpeakers(meetingID: meetingID)
-        #expect(rows.map(\.speakerKey) == ["Speaker 3", "Speaker 4"])
-        #expect(rows.map(\.lineTimes) == [["10:00:02"], ["10:00:05"]])
+        #expect(rows.map(\.speakerKey) == ["Speaker 2", "Speaker 3", "Local speaker 1", "Local speaker 2", "Local speaker 3", "Local speaker 4"])
+        #expect(rows.map(\.label) == ["Speaker 2", "Speaker 3", "Ada Lovelace", "Local speaker 2", "Local speaker 3", "Local speaker 4"])
+        #expect(try store.voiceprintCount(personID: ada) == 1, "the first session's named voice is still Ada's")
+
+        // Both sessions' in-room speakers stay apart: each is renamed and unnamed on its own lines.
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Local speaker 3", personID: ada, nameLabel: "Ada Lovelace")
+        try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Local speaker 1")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == """
+            [09:00:00] Local speaker 1: Before.
+            [09:00:03] Local speaker 2: Also before.
+            [09:00:06] Speaker 1: From the call.
+
+            — Resumed —
+
+            [10:00:02] Speaker 2: After one.
+            [10:00:05] Speaker 3: After two.
+            [10:00:07] Ada Lovelace: Room after.
+            [10:00:09] Local speaker 4: Room after, too.
+            """)
+        #expect(try store.voiceprintCount(personID: ada) == 1, "Ada's voice is now the second session's")
     }
 
     @Test("naming stores the speaker's voice as an exemplar; renaming moves it; unnaming removes it")
