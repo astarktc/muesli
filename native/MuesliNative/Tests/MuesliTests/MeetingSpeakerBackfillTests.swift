@@ -479,3 +479,48 @@ struct SpeakerBackfillChecksTests {
         #expect(checks.isEmpty)
     }
 }
+
+/// The backfill's run and a live meeting: the diarizer is never shared with a recording.
+@Suite("Speaker backfill run")
+struct SpeakerBackfillRunnerTests {
+    @MainActor
+    private final class World {
+        var capturing = false
+        var log: [String] = []
+    }
+
+    private func meeting(_ id: Int64) -> SpeakerBackfillMeeting {
+        SpeakerBackfillMeeting(
+            meetingID: id, title: "Synthetic", startTime: Date(timeIntervalSince1970: 0), recordingPath: "/tmp/synthetic.wav",
+            transcript: "", timelineStart: Date(timeIntervalSince1970: 0), alignmentTranscript: ""
+        )
+    }
+
+    @MainActor
+    @Test("a recording that starts mid-scan stops the scan at the next window; the meeting is scanned again once it ends")
+    func captureStartsMidScan() async throws {
+        let world = World()
+        let runner = SpeakerBackfillRunner(
+            isCapturing: { world.capturing },
+            waitWhileCapturing: {
+                world.log.append("wait")
+                world.capturing = false
+            },
+            scan: { meeting, progress in
+                for window in 1...3 {
+                    // As the diarizer does: progress after each window, then a cancellation check.
+                    await progress(Double(window) / 3)
+                    try Task.checkCancellation()
+                    world.log.append("\(meeting.meetingID):\(window)")
+                    // A meeting starts recording while the first meeting's first window is scanned.
+                    if meeting.meetingID == 1, window == 1, !world.log.contains("wait") { world.capturing = true }
+                }
+                world.log.append("\(meeting.meetingID):done")
+            },
+            onProgress: { _ in },
+            onMeetingDone: { world.log.append("next") }
+        )
+        try await runner.run([meeting(1), meeting(2)])
+        #expect(world.log == ["1:1", "wait", "1:1", "1:2", "1:3", "1:done", "next", "2:1", "2:2", "2:3", "2:done", "next"])
+    }
+}

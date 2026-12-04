@@ -1678,6 +1678,8 @@ actor TranscriptionCoordinator {
         while let window = try reader.next() {
             segments.append(contentsOf: try session.process(window))
             await progress(window.fraction)
+            // Each window is a point to stop at: the backfill yields to a live recording here.
+            try Task.checkCancellation()
         }
         try Task.checkCancellation()
         return RecordedAudioDiarizationResult(segments: segments, speakerCentroids: session.speakerCentroids())
