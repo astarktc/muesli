@@ -76,6 +76,8 @@ public enum MeetingSpeakerAligner {
         public let timestamp: String
         public let offset: Double
         public let end: Double
+        /// Which line of the transcript it is.
+        public let ref: MeetingSpeakerRewrite.LineRef
     }
 
     /// The transcript's speaker lines placed in the recording (see `align`).
@@ -85,7 +87,7 @@ public enum MeetingSpeakerAligner {
         let clock = calendar.dateComponents([.hour, .minute, .second], from: timelineStart)
         let startOfDay = Double((clock.hour ?? 0) * 3600 + (clock.minute ?? 0) * 60 + (clock.second ?? 0))
 
-        var placed: [(label: String, timestamp: String, offset: Double)] = []
+        var placed: [(line: MeetingSpeakerRewrite.SpeakerLine, offset: Double)] = []
         var dayCarry: Double = 0
         for line in MeetingSpeakerRewrite.speakerLines(in: transcript) {
             guard let seconds = secondsOfDay(line.timestamp) else { continue }
@@ -97,12 +99,12 @@ public enum MeetingSpeakerAligner {
                 dayCarry += 86_400
                 offset += 86_400
             }
-            placed.append((line.label, line.timestamp, offset))
+            placed.append((line, offset))
         }
         return placed.enumerated().map { index, line in
             let next = index + 1 < placed.count ? placed[index + 1].offset : .infinity
             let end = min(max(next, line.offset), line.offset + maximumLineSeconds)
-            return TimedLine(label: line.label, timestamp: line.timestamp, offset: line.offset, end: end)
+            return TimedLine(label: line.line.label, timestamp: line.line.timestamp, offset: line.offset, end: end, ref: line.line.ref)
         }
     }
 
