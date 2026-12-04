@@ -581,8 +581,9 @@ transaction, readers treat a missing table as empty, and it has no foreign key
 
 A live meeting writes one row per system-audio speaker with lines when it
 stops, and with "Identify in-room speakers" on one `mic` row per in-room
-speaker; a resumed meeting numbers its new call speakers on from the earlier
-ones. A re-transcription replaces the meeting's rows with `mix` rows for its
+speaker; a resumed meeting numbers its new call and in-room speakers on from
+the earlier ones on the same channel, so an earlier session's rows are never
+overwritten (a key already present is an insert error, not a replacement). A re-transcription replaces the meeting's rows with `mix` rows for its
 new labels and gives names back by voice (`auto`, or `suggested` when weaker),
 matching the new voices against the old rows' named people. The backfill of past meetings
 writes one `mix` row per voice label the live transcript already has ("You",
