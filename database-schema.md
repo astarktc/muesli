@@ -590,7 +590,8 @@ writes one `mix` row per voice label the live transcript already has ("You",
 "Speaker N", "Local speaker N"), keyed and labelled as the transcript has it,
 with the voice of the saved recording's cluster aligned to that label's lines,
 and proposes people (`backfill` or `suggested`); only an accepted proposal
-changes the transcript. A meeting with rows is not backfilled again. Other
+changes the transcript. A meeting with rows is not backfilled again, judged by
+its rows as reconciled with its transcript, so one whose rows all went stale is. Other
 writers of `raw_transcript` (Edit Transcript, Send's Replace, sync) do not
 touch these rows; reads and every mutation check them against the transcript
 as it is (`MeetingSpeaker.reconciled`): a row keeps the lines that still carry
