@@ -68,6 +68,8 @@ struct MeetingSpeakerOwnVoiceTests {
         #expect(rows.first?.personID == me)
         #expect(try store.voiceprintCount(personID: me) == 1, "an unconfirmed match adds no voice")
 
+        try store.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: "Local speaker 1", nameLabel: "You")
+        #expect(try store.meetingSpeakerPeople(meetingID: meetingID).isEmpty, "confirming yourself adds no participant")
         try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Local speaker 1")
         #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.room)
     }
