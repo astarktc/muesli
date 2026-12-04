@@ -609,7 +609,10 @@ person's voices are in `muesli_voiceprints`, created the same way:
 
 A person keeps at most 20 exemplars; past that the most redundant one (most
 similar to another of the same person) is dropped, and one named by hand is
-never dropped for a confirmed automatic one (`VoiceprintExemplars`). Voiceprints
+never dropped for a confirmed automatic one (`VoiceprintExemplars`). The cap
+holds per `person_id` as written; two people merged in People are matched by
+the 20 the same rule keeps from both, and nothing is deleted for it, so undoing
+the merge gives each its own exemplars back. Voiceprints
 are biometric: they stay in this Mac's `muesli.db`, Send never carries either
 table, and nothing here enters CloudKit, telemetry, exports or logs. A purge
 sweep at launch and after a meeting delete or "Clear all meetings" removes
