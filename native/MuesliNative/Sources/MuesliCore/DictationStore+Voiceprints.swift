@@ -450,9 +450,10 @@ extension DictationStore {
                     """, db: db)
                 removed.speakers = Int(sqlite3_changes(db))
             }
-            if try Self.tableExists(Self.scanFailuresTable, db: db) {
+            for table in [Self.scanFailuresTable, Self.sampleRescansTable] {
+                guard try Self.tableExists(table, db: db) else { continue }
                 try Self.voiceExecute("""
-                    DELETE FROM \(Self.scanFailuresTable)
+                    DELETE FROM \(table)
                     WHERE meeting_id NOT IN (SELECT id FROM meetings WHERE deleted_at IS NULL)
                     """, db: db)
             }
@@ -858,12 +859,12 @@ extension DictationStore {
 
     /// A table created before voice samples were stored gains their columns here, the
     /// one time, and every meeting a backfill scan left with no row Alex has decided on goes
-    /// back into the backfill queue once to store them: marked as a failed scan, so it is
-    /// scanned again through the retry path (aligned under its rows' keys; rows and proposals
-    /// kept; `SpeakerBackfillPolicy.maximumScanFailures` tries) and leaves the queue after its
-    /// first good scan, whether or not that scan finds a voice to sample. Meetings with a row
-    /// accepted, rejected, named by hand or named automatically stay as they are, without
-    /// samples. Call inside a transaction.
+    /// back into the backfill queue once to store them: marked in `sampleRescansTable`, so it
+    /// is scanned again through the retry path (aligned under its rows' keys; rows and
+    /// proposals kept) and leaves the queue after its first good scan, whether or not that
+    /// scan finds a voice to sample. Meetings with a row accepted, rejected, named by hand or
+    /// named automatically stay as they are, without samples, and so does a marked meeting
+    /// the moment one of its rows is decided (`backfillAlignment`). Call inside a transaction.
     static func addSampleColumns(db: OpaquePointer?) throws {
         guard try speakerTableExists(db: db), try !hasSampleColumns(db: db) else { return }
         try voiceExecute("ALTER TABLE \(meetingSpeakersTable) ADD COLUMN sample_start REAL", db: db)
@@ -875,11 +876,12 @@ extension DictationStore {
                 updated_at REAL NOT NULL
             )
             """, db: db)
+        try voiceExecute("CREATE TABLE IF NOT EXISTS \(sampleRescansTable) (meeting_id INTEGER PRIMARY KEY)", db: db)
         try voiceExecute("""
-            INSERT OR IGNORE INTO \(scanFailuresTable) (meeting_id, failures, updated_at)
-            SELECT meeting_id, 1, ? FROM \(meetingSpeakersTable) GROUP BY meeting_id
+            INSERT OR IGNORE INTO \(sampleRescansTable) (meeting_id)
+            SELECT meeting_id FROM \(meetingSpeakersTable) GROUP BY meeting_id
             HAVING SUM(channel != ?) = 0 AND SUM(COALESCE(assigned_by, '') IN ('manual', 'auto', 'confirmed', 'rejected')) = 0
-            """, [.real(Date().timeIntervalSince1970), .text(mixChannel)], db: db)
+            """, [.text(mixChannel)], db: db)
     }
 
     static func hasSampleColumns(db: OpaquePointer?) throws -> Bool {
