@@ -229,21 +229,18 @@ extension DictationStore {
     }
 
     /// Accepts a proposal (a backfill proposal or a live suggestion) through the confirm path:
-    /// the speaker's lines show the person ("You" for you) and the voice becomes the person's
-    /// exemplar. Anyone but you joins the meeting's people, as naming by hand does. Throws
-    /// `invalidName` when the person's name makes no label; name the speaker by hand then.
+    /// the speaker's lines show the person ("You" for you), the voice becomes the person's
+    /// exemplar, and anyone but you joins the meeting's people. Throws `invalidName` when the
+    /// person's name makes no label; name the speaker by hand then.
     public func acceptMeetingSpeakerProposal(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
-        let (personID, label) = try withChatDatabase { db -> (String, String) in
+        let label = try withChatDatabase { db -> String in
             guard let row = try Self.currentSpeakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
                   row.assignment == .backfill || row.assignment == .suggested, let personID = row.personID
             else { throw MeetingSpeakerNamingError.speakerNotFound }
-            if personID == (try Self.selfPersonID(db: db)) { return (personID, Self.selfLabel) }
+            if personID == (try Self.selfPersonID(db: db)) { return Self.selfLabel }
             guard let label = row.personName.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:))
             else { throw MeetingSpeakerNamingError.invalidName }
-            return (personID, label)
-        }
-        if label != Self.selfLabel {
-            _ = try addMeetingSpeakerPerson(meetingID: meetingID, .existing(personID: personID))
+            return label
         }
         try confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: label, now: now)
     }
