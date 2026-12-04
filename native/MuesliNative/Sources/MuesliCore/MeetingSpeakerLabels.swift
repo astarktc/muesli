@@ -34,8 +34,36 @@ public enum MeetingSpeakerLabels {
 
     /// N of "Speaker N", the system-audio numbering.
     public static func systemSpeakerNumber(_ label: String) -> Int? {
-        guard label.range(of: #"^Speaker \d+$"#, options: .regularExpression) != nil else { return nil }
-        return Int(label.dropFirst("Speaker ".count))
+        DiarizedSeries.system.number(label)
+    }
+
+    /// One channel's diarized labels: "Speaker N" for the call's audio, "Local speaker N" for
+    /// the in-room microphone.
+    public struct DiarizedSeries: Equatable, Sendable {
+        public let prefix: String
+
+        public static let system = DiarizedSeries(prefix: "Speaker ")
+        public static let mic = DiarizedSeries(prefix: "Local speaker ")
+
+        /// The series a live channel ("system", "mic") labels its speakers with.
+        public init?(channel: String) {
+            switch channel {
+            case "system": self = .system
+            case "mic": self = .mic
+            default: return nil
+            }
+        }
+
+        private init(prefix: String) { self.prefix = prefix }
+
+        /// N of a label of this series, written as the diarizer writes it.
+        public func number(_ label: String) -> Int? {
+            guard label.hasPrefix(prefix), let number = Int(label.dropFirst(prefix.count)), number >= 0,
+                  label == self.label(number) else { return nil }
+            return number
+        }
+
+        public func label(_ number: Int) -> String { prefix + String(number) }
     }
 
     /// A person's name as a speaker label: one to four words, each starting with a letter that

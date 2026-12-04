@@ -280,9 +280,11 @@ extension DictationStore {
     // MARK: - Voices
 
     /// Records a finished recording's diarized speakers (one channel) and returns the transcript
-    /// to save. A resumed meeting's new speakers are numbered on from the ones it already has
-    /// ("Speaker 3" rather than a second "Speaker 1"), in the transcript and in the rows alike.
-    /// Only speakers with lines in the transcript get a row.
+    /// to save. A resumed meeting's new speakers are numbered on from the ones it already has on
+    /// their channel ("Speaker 3" rather than a second "Speaker 1", "Local speaker 3" rather
+    /// than a second "Local speaker 1"), in the transcript and in the rows alike, so an earlier
+    /// session's speakers keep their rows, names and voices. Only speakers with lines in the
+    /// transcript get a row.
     ///
     /// Each voice is then matched against the enrolled people: the meeting's calendar people
     /// when it has any, else everyone (`SpeakerVoiceprintMatcher`). A confident match names the
@@ -301,12 +303,12 @@ extension DictationStore {
                 let stored = try Self.voiceRows("SELECT raw_transcript FROM meetings WHERE id = ?",
                                                 [.integer(meetingID)], db: db) { $0.text(0) ?? "" }.first ?? ""
                 let existing = try Self.speakerRows(meetingID: meetingID, db: db)
-                let offset = (existing.map(\.speakerKey) + MeetingSpeakerRewrite.speakerLines(in: stored).map(\.label))
-                    .compactMap(MeetingSpeakerLabels.systemSpeakerNumber).max() ?? 0
                 var transcript = transcript
                 var observations = observations
-                if offset > 0, channel == "system" {
-                    (transcript, observations) = Self.renumbered(transcript, observations, by: offset)
+                if let series = MeetingSpeakerLabels.DiarizedSeries(channel: channel) {
+                    let offset = (existing.map(\.speakerKey) + MeetingSpeakerRewrite.speakerLines(in: stored).map(\.label))
+                        .compactMap(series.number).max() ?? 0
+                    if offset > 0 { (transcript, observations) = Self.renumbered(transcript, observations, in: series, by: offset) }
                 }
                 var recorded: [(MeetingSpeakerObservation, [MeetingSpeakerRewrite.LineRef])] = []
                 for observation in observations {
@@ -567,6 +569,9 @@ extension DictationStore {
                          [.integer(meetingID), .text(speakerKey)], db: db)
     }
 
+    /// Adds a new speaker row. A row with the key already there is an error, never replaced:
+    /// it would take another speaker's name, voice and lines (callers number new speakers
+    /// apart from the meeting's rows first).
     static func insertObservedSpeaker(
         _ observation: MeetingSpeakerObservation, meetingID: Int64, channel: String,
         lineRefs: [MeetingSpeakerRewrite.LineRef], now: Date, db: OpaquePointer?
@@ -574,7 +579,7 @@ extension DictationStore {
         let centroid = observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds
             ? observation.centroid.flatMap(SpeakerVoiceVector.normalized) : nil
         try voiceExecute("""
-            INSERT OR REPLACE INTO \(meetingSpeakersTable)
+            INSERT INTO \(meetingSpeakersTable)
                 (meeting_id, speaker_key, label, channel, embedding, speech_seconds, embedder, line_refs, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [.integer(meetingID), .text(observation.key), .text(observation.key), .text(channel),
@@ -586,19 +591,20 @@ extension DictationStore {
         String(decoding: try JSONEncoder().encode(lineRefs), as: UTF8.self)
     }
 
-    /// "Speaker N" becomes "Speaker N+offset" in the transcript's line prefixes and the keys,
-    /// highest first so no renamed label collides with one still to be renamed.
+    /// "Speaker N" (or "Local speaker N") becomes N+offset in the transcript's line prefixes and
+    /// the keys, highest first so no renamed label collides with one still to be renamed.
     private static func renumbered(
-        _ transcript: String, _ observations: [MeetingSpeakerObservation], by offset: Int
+        _ transcript: String, _ observations: [MeetingSpeakerObservation],
+        in series: MeetingSpeakerLabels.DiarizedSeries, by offset: Int
     ) -> (String, [MeetingSpeakerObservation]) {
         var transcript = transcript
-        let numbers = observations.compactMap { MeetingSpeakerLabels.systemSpeakerNumber($0.key) }.sorted(by: >)
+        let numbers = observations.compactMap { series.number($0.key) }.sorted(by: >)
         for number in numbers {
-            transcript = MeetingSpeakerRewrite.rewrite(transcript, label: "Speaker \(number)", to: "Speaker \(number + offset)")
+            transcript = MeetingSpeakerRewrite.rewrite(transcript, label: series.label(number), to: series.label(number + offset))
         }
         let renamed = observations.map { observation in
-            MeetingSpeakerLabels.systemSpeakerNumber(observation.key).map {
-                MeetingSpeakerObservation(key: "Speaker \($0 + offset)", centroid: observation.centroid,
+            series.number(observation.key).map {
+                MeetingSpeakerObservation(key: series.label($0 + offset), centroid: observation.centroid,
                                           speechSeconds: observation.speechSeconds)
             } ?? observation
         }
