@@ -242,10 +242,23 @@ struct MeetingVoiceprintStoreTests {
         let row = try #require(store.meetingSpeakers(meetingID: meetingID).first)
         #expect(row.assignment == .suggested && row.personID == ada && row.label == "Speaker 1")
         #expect(try store.voiceprintCount(personID: ada) == 1)
+        #expect(try store.meetingSpeakerPeople(meetingID: meetingID).isEmpty)
 
         try store.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1", nameLabel: "Ada Lovelace")
         #expect(try store.meeting(id: meetingID)?.rawTranscript.contains("[10:00:02] Ada Lovelace: Hello from one.") == true)
         #expect(try store.voiceprintCount(personID: ada) == 2)
+        #expect(try store.meetingSpeakerPeople(meetingID: meetingID).map(\.personID) == [ada], "confirming joins the meeting's people")
+    }
+
+    @Test("confirming an automatic name joins the person to a meeting without an invite")
+    func confirmAutoJoinsPeople() throws {
+        let store = try makeStore()
+        let ada = try enrollAda(store)
+        let (meetingID, _) = try recordLater(store, adaSimilarity: 0.9, invite: nil)
+        #expect(try store.meetingSpeakers(meetingID: meetingID).first?.assignment == .auto)
+        #expect(try store.meetingSpeakerPeople(meetingID: meetingID).isEmpty)
+        try store.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1", nameLabel: "Ada Lovelace")
+        #expect(try store.meetingSpeakerPeople(meetingID: meetingID).map(\.personID) == [ada])
     }
 
     @Test("Forget voice deletes every exemplar of the person and keeps the names")

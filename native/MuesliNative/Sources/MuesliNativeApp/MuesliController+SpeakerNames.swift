@@ -48,11 +48,13 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
-    /// Confirms an automatic or suggested match under `nameLabel`; its voice becomes an exemplar.
+    /// Confirms an automatic or suggested match under `nameLabel`: its voice becomes an
+    /// exemplar, and the person joins the meeting's people unless they attend.
     func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String) async throws {
         try await onSpeakerStore {
             try $0.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: nameLabel)
         }
+        NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meetingID)
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
