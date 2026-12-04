@@ -773,7 +773,9 @@ struct MeetingDetailView: View {
                         .allowsHitTesting(documentMode == .notes)
                         .accessibilityHidden(documentMode != .notes)
 
-                    MeetingTranscriptView(transcript: meeting.rawTranscript, highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil })
+                    MeetingTranscriptView(transcript: meeting.rawTranscript, highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil },
+                                          meetingID: meeting.id, controller: controller,
+                                          speakerNamingEnabled: meeting.status != .recording && meeting.status != .processing)
                         .opacity(documentMode == .transcript ? 1 : 0)
                         .allowsHitTesting(documentMode == .transcript)
                         .accessibilityHidden(documentMode != .transcript)
@@ -2391,7 +2393,7 @@ struct TranscriptChatMessage: Identifiable, Equatable {
             let remainderStart = line.index(after: timestampEnd)
             let remainder = line[remainderStart...]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let speakerText = splitSpeakerAndText(remainder)
+            let speakerText = splitSpeakerAndText(remainder, timestamped: true)
             return TranscriptChatMessage(
                 id: id,
                 timestamp: timestamp.isEmpty ? nil : timestamp,
@@ -2409,13 +2411,14 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         )
     }
 
-    private static func splitSpeakerAndText(_ text: String) -> (speaker: String?, text: String) {
+    private static func splitSpeakerAndText(_ text: String, timestamped: Bool = false) -> (speaker: String?, text: String) {
         guard let separator = text.firstIndex(of: ":") else {
             return (nil, text)
         }
 
         let candidate = text[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isLikelySpeakerLabel(candidate) else {
+        // A named speaker (voiceprints patch) renders as a speaker on timestamped lines.
+        guard isLikelySpeakerLabel(candidate) || (timestamped && MeetingSpeakerLabels.isNameLabel(candidate)) else {
             return (nil, text)
         }
 
@@ -2513,12 +2516,19 @@ private struct RelatedMeetingsSection: View {
 private struct MeetingTranscriptView: View {
     let transcript: String
     var highlightedRange: NSRange? = nil
+    var meetingID: Int64? = nil
+    var speakerNamingEnabled = false
     @State private var messages: [TranscriptChatMessage]
+    @State private var speakerNames: MeetingSpeakerNamingModel?
 
-    init(transcript: String, highlightedRange: NSRange? = nil) {
+    init(transcript: String, highlightedRange: NSRange? = nil, meetingID: Int64? = nil,
+         controller: MuesliController? = nil, speakerNamingEnabled: Bool = false) {
         self.transcript = transcript
         self.highlightedRange = highlightedRange
+        self.meetingID = meetingID
+        self.speakerNamingEnabled = speakerNamingEnabled
         _messages = State(initialValue: TranscriptChatMessage.messages(from: transcript))
+        _speakerNames = State(initialValue: controller.map(MeetingSpeakerNamingModel.init))
     }
 
     var body: some View {
@@ -2534,6 +2544,7 @@ private struct MeetingTranscriptView: View {
                 } else {
                     ForEach(messages) { message in
                         TranscriptChatBubble(message: message)
+                            .modifier(MeetingSpeakerBubbleMenu(message: message, model: speakerNames, isEnabled: speakerNamingEnabled))
                             .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
                             .id(message.id)
                     }
@@ -2550,6 +2561,7 @@ private struct MeetingTranscriptView: View {
             messages = TranscriptChatMessage.messages(from: newTranscript)
         }
         }
+        .modifier(MeetingSpeakerNamingHost(model: speakerNames, meetingID: meetingID))
     }
     private var highlightedMessageID: Int? {
         guard let range = highlightedRange else { return nil }

@@ -613,6 +613,29 @@ optional run-length BLOB. It survives later text edits because it describes the
 original speech. Deletion removes it. Unlike the Insights token caches, it cannot
 be reconstructed from edited transcript text; older dictations are not backfilled.
 
+### Speaker names and voiceprints (our patch)
+
+Naming a transcript speaker rewrites the label of that speaker's lines in
+`meetings.raw_transcript` (`[HH:mm:ss] Speaker 2:` becomes
+`[HH:mm:ss] <name>:`, line prefixes only), so the name travels wherever the
+transcript does. The speaker → person link lives in `muesli_meeting_speakers`,
+a table of the patch's own. It is not part of `migrateIfNeeded`: the first
+naming creates it with `CREATE TABLE IF NOT EXISTS` inside its own
+transaction, readers treat a missing table as empty, and it has no foreign key
+("Clear all meetings" deletes every `meeting_people` row).
+
+| Column | Meaning |
+| --- | --- |
+| `meeting_id`, `speaker_key` | Primary key: the meeting and the speaker's label at diarization time (`Speaker 2`, `Local speaker 1`), which never changes. |
+| `label` | The label the transcript uses now: the key, or a name. |
+| `channel` | `system` (the call's audio) or `mic` (in-room speakers). |
+| `embedding`, `speech_seconds`, `embedder` | The speaker's voice: an L2-normalized float32 little-endian centroid (NULL under 10 s of speech), its diarized speech and the embedding model. |
+| `person_id` | `meeting_people.id` as written; reads resolve it through active `meeting_people_merges`. |
+| `assigned_by` | `manual` (named by hand), `auto` (voice match, unconfirmed), `confirmed`, `suggested` (offered, transcript unchanged) or `rejected` (undone; `person_id` is not offered again). |
+| `score` | Cosine similarity of the voice match. |
+| `line_times` | JSON array of the timestamps of the speaker's lines, so two speakers given one name are unnamed separately. |
+| `updated_at` | Unix seconds. |
+
 ### Cotypist typeahead history
 
 Experimental, dev builds only. Written by `DictationStore.recordCotypistSuggestion`

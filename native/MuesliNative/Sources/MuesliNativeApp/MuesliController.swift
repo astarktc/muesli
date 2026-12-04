@@ -1659,6 +1659,8 @@ public final class MuesliController: NSObject {
     }
 
     var timeTurnerRecapDatabaseURL: URL { dictationStore.resolvedDatabaseURL }
+    /// Speaker names and voiceprints (our voiceprints patch) use the same database.
+    var speakerNamesDatabaseURL: URL { dictationStore.resolvedDatabaseURL }
 
     func meeting(id: Int64) -> MeetingRecord? {
         if let row = appState.meetingRows.first(where: { $0.id == id }) {

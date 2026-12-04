@@ -40,6 +40,23 @@ struct TranscriptChatMessageTests {
         #expect(!messages[1].isUser)
     }
 
+    @Test("named speakers render as speakers on timestamped lines only")
+    func namedSpeakers() {
+        let messages = TranscriptChatMessage.messages(from: """
+        [10:00:00] Ada Lovelace: Hello.
+        [10:00:03] Ludwig van Beethoven: Note: the deadline moved.
+        [10:00:06] the plan: ship it
+        [10:00:09] Agenda item 3: budget
+        Grace Hopper: no timestamp, no speaker
+        """)
+        #expect(messages.map(\.speaker) == ["Ada Lovelace", "Ludwig van Beethoven", nil, nil, nil])
+        #expect(messages.map(\.text) == [
+            "Hello.", "Note: the deadline moved.", "the plan: ship it", "Agenda item 3: budget",
+            "Grace Hopper: no timestamp, no speaker",
+        ])
+        #expect(messages.allSatisfy { !$0.isUser })
+    }
+
     @Test("plain transcript lines are preserved")
     func plainTranscriptLinesArePreserved() {
         let messages = TranscriptChatMessage.messages(from: """
