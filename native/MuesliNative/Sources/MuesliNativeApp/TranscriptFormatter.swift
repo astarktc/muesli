@@ -96,6 +96,11 @@ enum TranscriptFormatter {
         }.joined(separator: "\n")
     }
 
+    /// Raw diarizer ID → "Speaker 1", "Speaker 2", … as `merge` labels system speakers.
+    static func speakerLabels(for diarizationSegments: [TimedSpeakerSegment]) -> [String: String] {
+        speakerLabelMap(for: diarizationSegments, prefix: "Speaker")
+    }
+
     /// Raw diarizer ID → overridden display name or "<prefix> 1", "<prefix> 2", … in first-appearance order.
     /// Keeps ordinal numbering deterministic even when earlier speakers are overridden.
     private static func speakerLabelMap(

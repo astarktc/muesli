@@ -333,6 +333,9 @@ final class MeetingSession {
     var manualNotesProvider: (() async -> String?)?
     var participantNamesProvider: (() async -> [String])?
     var awaitPendingRosterPersistence: (@Sendable () async -> Void)?
+    /// Voiceprints patch: records the system channel's speakers and returns the transcript to
+    /// keep (renumbered for a resumed meeting, recognized voices named).
+    var meetingSpeakersRecorder: ((String, [MeetingSpeakerObservation]) async -> String)?
     var liveTitleProvider: (() async -> String?)?
     /// Formatted notes of the predecessor meeting when this session records a
     /// follow-up; injected into the summary prompt for action-item carry-forward.
@@ -1409,10 +1412,12 @@ final class MeetingSession {
         }
 
         var diarizationSegments: [TimedSpeakerSegment]?
+        var systemSpeakerCentroids: [String: [Float]] = [:]
         if let systemAudioURL {
             // Run speaker diarization on system audio (batch post-processing)
-            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL, backend: currentBackend()) {
-                diarizationSegments = diarizationResult
+            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudioWithCentroids(at: systemAudioURL, backend: currentBackend()) {
+                diarizationSegments = diarizationResult.segments
+                systemSpeakerCentroids = diarizationResult.speakerCentroids
             }
         }
 
@@ -1521,6 +1526,13 @@ final class MeetingSession {
         )
 
         var rawTranscript = TranscriptFormatter.applyingVocabulary(to: mergedTranscript, words: await finalVocabulary())
+        // Voiceprints patch: after the vocabulary, so each speaker's lines are recorded as saved.
+        let speakerObservations = MeetingSpeakerCapture.observations(
+            segments: protectedTranscriptInputs.diarizationSegments ?? [], centroids: systemSpeakerCentroids
+        )
+        if let meetingSpeakersRecorder, !speakerObservations.isEmpty {
+            rawTranscript = await meetingSpeakersRecorder(rawTranscript, speakerObservations)
+        }
 
         let titleManualNotes = await manualNotesProvider?()
         let generatedTitle: String

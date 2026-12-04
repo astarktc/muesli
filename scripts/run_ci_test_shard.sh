@@ -364,6 +364,8 @@ case "${shard}" in
       SystemTurnNormalizerTests
       SpeakerAttributionTests
       MeetingSpeakerNamingTests
+      MeetingVoiceprintStoreTests
+      VoiceprintExemplarPolicyTests
       MeetingSummaryBackendTests
       MeetingResummarizationPolicyTests
       MeetingTemplateResolutionTests

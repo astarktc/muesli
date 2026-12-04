@@ -72,6 +72,9 @@ public enum MeetingSpeakerNamingError: Error, LocalizedError, Equatable {
 /// them through active `meeting_people_merges`, so a merge and its undo need no rewrite here.
 extension DictationStore {
     static let meetingSpeakersTable = "muesli_meeting_speakers"
+    /// Each person's exemplar voices. Biometric data: local to this Mac, never sent (Send's
+    /// bundle carries neither table) and swept when its person is gone.
+    static let voiceprintsTable = "muesli_voiceprints"
     /// The WeSpeaker v2 model FluidAudio's `DiarizerManager` embeds speakers with (256-d).
     public static let speakerEmbedder = "fluidaudio/speaker-diarization-coreml/wespeaker_v2"
 
@@ -167,6 +170,8 @@ extension DictationStore {
                     meetingID: meetingID, key: speaker.key, label: nameLabel, channel: speaker.channel,
                     personID: personID, assignment: .manual, score: nil, lineTimes: lineTimes, now: now, db: db
                 )
+                try Self.storeExemplar(meetingID: meetingID, speakerKey: speaker.key, personID: personID,
+                                       isManual: true, now: now, db: db)
             }
         }
     }
@@ -188,8 +193,217 @@ extension DictationStore {
                     personID: wasMatch ? row.personID : nil, assignment: wasMatch ? .rejected : nil,
                     score: wasMatch ? row.score : nil, lineTimes: lineTimes, now: now, db: db
                 )
+                try Self.removeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, db: db)
             }
         }
+    }
+
+    // MARK: - Voices
+
+    /// Records a finished recording's diarized speakers (one channel) and returns the transcript
+    /// to save. A resumed meeting's new speakers are numbered on from the ones it already has
+    /// ("Speaker 3" rather than a second "Speaker 1"), in the transcript and in the rows alike.
+    /// Only speakers with lines in the transcript get a row.
+    public func recordMeetingSpeakers(
+        meetingID: Int64,
+        transcript: String,
+        channel: String = "system",
+        observations: [MeetingSpeakerObservation],
+        now: Date = Date()
+    ) throws -> String {
+        try withChatDatabase { db in
+            try Self.voiceTransaction(db: db) {
+                try Self.createSpeakerTables(db: db)
+                let stored = try Self.voiceRows("SELECT raw_transcript FROM meetings WHERE id = ?",
+                                                [.integer(meetingID)], db: db) { $0.text(0) ?? "" }.first ?? ""
+                let existing = try Self.speakerRows(meetingID: meetingID, db: db)
+                let offset = (existing.map(\.speakerKey) + MeetingSpeakerRewrite.speakerLines(in: stored).map(\.label))
+                    .compactMap(MeetingSpeakerLabels.systemSpeakerNumber).max() ?? 0
+                var transcript = transcript
+                var observations = observations
+                if offset > 0, channel == "system" {
+                    (transcript, observations) = Self.renumbered(transcript, observations, by: offset)
+                }
+                for observation in observations {
+                    var seen = Set<String>()
+                    let lineTimes = MeetingSpeakerRewrite.timestamps(of: observation.key, in: transcript)
+                        .filter { seen.insert($0).inserted }
+                    guard !lineTimes.isEmpty else { continue }
+                    try Self.insertObservedSpeaker(
+                        observation, meetingID: meetingID, channel: channel, lineTimes: lineTimes, now: now, db: db
+                    )
+                }
+                return transcript
+            }
+        }
+    }
+
+    /// Deletes a meeting's speaker rows, as after a re-transcription replaced its labels. The
+    /// people's exemplars stay.
+    public func deleteMeetingSpeakers(meetingID: Int64) throws {
+        try withChatDatabase { db in
+            guard try Self.speakerTableExists(db: db) else { return }
+            try Self.voiceExecute("DELETE FROM \(Self.meetingSpeakersTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
+        }
+    }
+
+    /// How many exemplar voices the person (merges resolved) keeps.
+    public func voiceprintCount(personID: String) throws -> Int {
+        try withChatDatabase { db in
+            guard try Self.tableExists(Self.voiceprintsTable, db: db) else { return 0 }
+            let person = try Self.resolvedPersonID(personID, db: db)
+            return try Self.exemplarRows(db: db).filter { $0.personID == person }.count
+        }
+    }
+
+    /// "Forget voice": deletes every exemplar of the person (merges resolved). Their names in
+    /// transcripts and the meetings' speaker rows stay.
+    @discardableResult
+    public func forgetVoice(personID: String) throws -> Int {
+        try withChatDatabase { db in
+            guard try Self.tableExists(Self.voiceprintsTable, db: db) else { return 0 }
+            return try Self.voiceTransaction(db: db) {
+                let person = try Self.resolvedPersonID(personID, db: db)
+                let ids = try Self.exemplarRows(db: db).filter { $0.personID == person }.map(\.id)
+                for id in ids {
+                    try Self.voiceExecute("DELETE FROM \(Self.voiceprintsTable) WHERE id = ?", [.integer(id)], db: db)
+                }
+                return ids.count
+            }
+        }
+    }
+
+    /// The purge sweep, run at launch and after meetings are deleted or cleared: speaker rows
+    /// whose meeting is deleted or gone, and exemplars whose person is gone. Neither table has
+    /// a foreign key, so this keeps the biometric rows from outliving their meetings and people.
+    @discardableResult
+    public func purgeOrphanedVoiceData() throws -> (speakers: Int, voiceprints: Int) {
+        try withChatDatabase { db in
+            var removed = (speakers: 0, voiceprints: 0)
+            if try Self.speakerTableExists(db: db) {
+                try Self.voiceExecute("""
+                    DELETE FROM \(Self.meetingSpeakersTable)
+                    WHERE meeting_id NOT IN (SELECT id FROM meetings WHERE deleted_at IS NULL)
+                    """, db: db)
+                removed.speakers = Int(sqlite3_changes(db))
+            }
+            if try Self.tableExists(Self.voiceprintsTable, db: db) {
+                try Self.voiceExecute(
+                    "DELETE FROM \(Self.voiceprintsTable) WHERE person_id NOT IN (SELECT id FROM meeting_people)", db: db
+                )
+                removed.voiceprints = Int(sqlite3_changes(db))
+            }
+            return removed
+        }
+    }
+
+    // MARK: - Exemplars
+
+    struct ExemplarRow {
+        let id: Int64
+        /// Resolved through active merges.
+        let personID: String
+        let embedding: [Float]
+        let isManual: Bool
+        let createdAt: Double
+    }
+
+    /// Every usable exemplar of the current embedder.
+    static func exemplarRows(db: OpaquePointer?) throws -> [ExemplarRow] {
+        guard try tableExists(voiceprintsTable, db: db) else { return [] }
+        let rows = try voiceRows("""
+            SELECT id, person_id, embedding, origin, created_at FROM \(voiceprintsTable) WHERE embedder = ? ORDER BY id
+            """, [.text(speakerEmbedder)], db: db) { row in
+            (row.int(0), row.text(1) ?? "", row.blob(2), row.text(3), row.double(4))
+        }
+        var resolved: [String: String] = [:]
+        return try rows.compactMap { id, person, blob, origin, createdAt in
+            guard let embedding = blob.flatMap(SpeakerVoiceVector.decode), SpeakerVoiceVector.isUsable(embedding) else { return nil }
+            if resolved[person] == nil { resolved[person] = try resolvedPersonID(person, db: db) }
+            return ExemplarRow(id: id, personID: resolved[person] ?? person, embedding: embedding,
+                               isManual: origin == MeetingSpeaker.Assignment.manual.rawValue, createdAt: createdAt)
+        }
+    }
+
+    /// Stores the speaker's voice as an exemplar of `personID`, replacing an earlier exemplar
+    /// from the same speaker. Callers pass only confirmed assignments (named by hand, or a
+    /// match Alex confirmed), so an unconfirmed automatic match never becomes a voice. A
+    /// speaker without a voice (under the minimum speech, or another embedder) adds nothing.
+    static func storeExemplar(
+        meetingID: Int64, speakerKey: String, personID: String, isManual: Bool, now: Date, db: OpaquePointer?
+    ) throws {
+        try removeExemplar(meetingID: meetingID, speakerKey: speakerKey, db: db)
+        guard let voice = try voiceRows("""
+            SELECT embedding, speech_seconds, channel FROM \(meetingSpeakersTable)
+            WHERE meeting_id = ? AND speaker_key = ? AND embedder = ? AND embedding IS NOT NULL
+            """, [.integer(meetingID), .text(speakerKey), .text(speakerEmbedder)], db: db, map: {
+                ($0.blob(0).flatMap(SpeakerVoiceVector.decode), $0.double(1), $0.text(2) ?? "system")
+            }).first,
+            let embedding = voice.0.flatMap(SpeakerVoiceVector.normalized),
+            voice.1 >= VoiceprintExemplars.minimumSpeechSeconds else { return }
+        let person = try resolvedPersonID(personID, db: db)
+        let existing = try exemplarRows(db: db).filter { $0.personID == person && $0.embedding.count == embedding.count }
+        let admission = VoiceprintExemplars.admit(
+            .init(id: nil, embedding: embedding, isManual: isManual, createdAt: now.timeIntervalSince1970),
+            into: existing.map { .init(id: $0.id, embedding: $0.embedding, isManual: $0.isManual, createdAt: $0.createdAt) }
+        )
+        switch admission {
+        case .reject:
+            return
+        case .addReplacing(let id):
+            try voiceExecute("DELETE FROM \(voiceprintsTable) WHERE id = ?", [.integer(id)], db: db)
+        case .add:
+            break
+        }
+        try voiceExecute("""
+            INSERT INTO \(voiceprintsTable)
+                (person_id, embedder, dimension, embedding, channel, speech_seconds, origin, source_meeting_id, source_key, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [.text(person), .text(speakerEmbedder), .integer(Int64(embedding.count)),
+                  .blob(SpeakerVoiceVector.encode(embedding)), .text(voice.2), .real(voice.1),
+                  .text(isManual ? MeetingSpeaker.Assignment.manual.rawValue : MeetingSpeaker.Assignment.confirmed.rawValue),
+                  .integer(meetingID), .text(speakerKey), .real(now.timeIntervalSince1970)], db: db)
+    }
+
+    static func removeExemplar(meetingID: Int64, speakerKey: String, db: OpaquePointer?) throws {
+        guard try tableExists(voiceprintsTable, db: db) else { return }
+        try voiceExecute("DELETE FROM \(voiceprintsTable) WHERE source_meeting_id = ? AND source_key = ?",
+                         [.integer(meetingID), .text(speakerKey)], db: db)
+    }
+
+    private static func insertObservedSpeaker(
+        _ observation: MeetingSpeakerObservation, meetingID: Int64, channel: String, lineTimes: [String],
+        now: Date, db: OpaquePointer?
+    ) throws {
+        let centroid = observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds
+            ? observation.centroid.flatMap(SpeakerVoiceVector.normalized) : nil
+        let times = String(decoding: try JSONEncoder().encode(lineTimes), as: UTF8.self)
+        try voiceExecute("""
+            INSERT OR REPLACE INTO \(meetingSpeakersTable)
+                (meeting_id, speaker_key, label, channel, embedding, speech_seconds, embedder, line_times, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [.integer(meetingID), .text(observation.key), .text(observation.key), .text(channel),
+                  centroid.map { .blob(SpeakerVoiceVector.encode($0)) } ?? .null, .real(observation.speechSeconds),
+                  .text(speakerEmbedder), .text(times), .real(now.timeIntervalSince1970)], db: db)
+    }
+
+    /// "Speaker N" becomes "Speaker N+offset" in the transcript's line prefixes and the keys,
+    /// highest first so no renamed label collides with one still to be renamed.
+    private static func renumbered(
+        _ transcript: String, _ observations: [MeetingSpeakerObservation], by offset: Int
+    ) -> (String, [MeetingSpeakerObservation]) {
+        var transcript = transcript
+        let numbers = observations.compactMap { MeetingSpeakerLabels.systemSpeakerNumber($0.key) }.sorted(by: >)
+        for number in numbers {
+            transcript = MeetingSpeakerRewrite.rewrite(transcript, label: "Speaker \(number)", to: "Speaker \(number + offset)").transcript
+        }
+        let renamed = observations.map { observation in
+            MeetingSpeakerLabels.systemSpeakerNumber(observation.key).map {
+                MeetingSpeakerObservation(key: "Speaker \($0 + offset)", centroid: observation.centroid,
+                                          speechSeconds: observation.speechSeconds)
+            } ?? observation
+        }
+        return (transcript, renamed)
     }
 
     // MARK: - Internals
@@ -268,6 +482,22 @@ extension DictationStore {
 
     static func createSpeakerTables(db: OpaquePointer?) throws {
         try voiceExecute("""
+            CREATE TABLE IF NOT EXISTS \(voiceprintsTable) (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                person_id TEXT NOT NULL,
+                embedder TEXT NOT NULL,
+                dimension INTEGER NOT NULL,
+                embedding BLOB NOT NULL,
+                channel TEXT NOT NULL,
+                speech_seconds REAL NOT NULL,
+                origin TEXT NOT NULL,
+                source_meeting_id INTEGER,
+                source_key TEXT,
+                created_at REAL NOT NULL
+            )
+            """, db: db)
+        try voiceExecute("CREATE INDEX IF NOT EXISTS idx_\(voiceprintsTable)_person ON \(voiceprintsTable)(person_id)", db: db)
+        try voiceExecute("""
             CREATE TABLE IF NOT EXISTS \(meetingSpeakersTable) (
                 meeting_id INTEGER NOT NULL,
                 speaker_key TEXT NOT NULL,
@@ -287,8 +517,12 @@ extension DictationStore {
     }
 
     static func speakerTableExists(db: OpaquePointer?) throws -> Bool {
+        try tableExists(meetingSpeakersTable, db: db)
+    }
+
+    static func tableExists(_ name: String, db: OpaquePointer?) throws -> Bool {
         try !voiceRows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                       [.text(meetingSpeakersTable)], db: db) { _ in true }.isEmpty
+                       [.text(name)], db: db) { _ in true }.isEmpty
     }
 
     static func speakerRows(meetingID: Int64, db: OpaquePointer?) throws -> [MeetingSpeaker] {
