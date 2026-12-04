@@ -117,26 +117,48 @@ public enum VoiceprintExemplars {
     ) -> Admission {
         guard existing.count >= maximum else { return .add }
         let pool = existing + [newcomer]
-        let evictable: [Int]
-        let automatic = pool.indices.filter { !pool[$0].isManual }
-        if newcomer.isManual {
-            evictable = automatic.isEmpty ? Array(pool.indices) : automatic
-        } else {
-            evictable = automatic
+        guard let victim = victim(in: pool.indices, of: pool, similarity: similarities(pool)), let id = pool[victim].id
+        else { return .reject }
+        return .addReplacing(id: id)
+    }
+
+    /// The exemplars a person is matched by when they hold more than the cap, as two people
+    /// merged in People do (each side keeps its own up to the cap, so undoing the merge gives
+    /// both back): the same rule as admission, applied until `maximum` remain.
+    public static func selection(_ exemplars: [Exemplar], maximum: Int = maximumPerPerson) -> [Exemplar] {
+        let similarity = similarities(exemplars)
+        var remaining = Array(exemplars.indices)
+        while remaining.count > maximum, let victim = victim(in: remaining, of: exemplars, similarity: similarity) {
+            remaining.removeAll { $0 == victim }
         }
-        func redundancy(_ index: Int) -> Float {
-            pool.indices.filter { $0 != index }
-                .compactMap { SpeakerVoiceVector.cosineSimilarity(pool[index].embedding, pool[$0].embedding) }
-                .max() ?? -1
-        }
-        let victim = evictable.max { lhs, rhs in
-            let (left, right) = (redundancy(lhs), redundancy(rhs))
+        return remaining.map { exemplars[$0] }
+    }
+
+    /// The exemplar of `pool` (indices into `exemplars`) to drop: the most redundant (most
+    /// similar to another in the pool), the older of equals, and an automatic one while any
+    /// remains, so a voice named by hand never goes for a confirmed automatic one. The newcomer
+    /// (no id) counts as the newest.
+    private static func victim<Pool: Collection<Int>>(
+        in pool: Pool, of exemplars: [Exemplar], similarity: [[Float]]
+    ) -> Int? {
+        let automatic = pool.filter { !exemplars[$0].isManual }
+        let evictable = automatic.isEmpty ? Array(pool) : automatic
+        let redundancy = Dictionary(uniqueKeysWithValues: evictable.map { index in
+            (index, pool.filter { $0 != index }.map { similarity[index][$0] }.max() ?? -1)
+        })
+        return evictable.max { lhs, rhs in
+            let (left, right) = (redundancy[lhs] ?? -1, redundancy[rhs] ?? -1)
             if left != right { return left < right }
             // Equally redundant: the older one goes (the newcomer is the newest).
-            return age(pool[lhs]) > age(pool[rhs])
+            return age(exemplars[lhs]) > age(exemplars[rhs])
         }
-        guard let victim, let id = pool[victim].id else { return .reject }
-        return .addReplacing(id: id)
+    }
+
+    /// Pairwise cosine similarity; -1 where it is undefined.
+    private static func similarities(_ exemplars: [Exemplar]) -> [[Float]] {
+        exemplars.map { lhs in
+            exemplars.map { rhs in SpeakerVoiceVector.cosineSimilarity(lhs.embedding, rhs.embedding) ?? -1 }
+        }
     }
 
     private static func age(_ exemplar: Exemplar) -> Double {
