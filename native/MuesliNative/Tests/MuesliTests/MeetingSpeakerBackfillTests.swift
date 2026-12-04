@@ -64,6 +64,40 @@ struct MeetingSpeakerAlignerTests {
         #expect(matches["Speaker 2"] == nil && matches["Speaker 3"] == nil,
                 "r is half Speaker 2 and half Speaker 3, so its voice is neither's")
     }
+
+    private func sample(_ transcript: String, _ segments: [MeetingSpeakerAligner.Segment],
+                        label: String = "Speaker 1", cluster: String = "B") -> SpeakerVoiceSample? {
+        MeetingSpeakerAligner.voiceSample(label: label, cluster: cluster, transcript: transcript, timelineStart: Self.start,
+                                          segments: segments, timeZone: Self.utc)
+    }
+
+    @Test("a voice sample is the speaker's own longest stretch within its lines, never a neighbour's speech after a short remark")
+    func voiceSampleIsTheSpeakersOwn() {
+        // A one-word reply, then Alex talks on for 40 s before the next labelled line: the
+        // reply's line is the label's longest, but almost none of it is Speaker 1's voice.
+        let transcript = """
+        [10:00:00] Speaker 1: Yes.
+        [10:00:50] Speaker 1: A real answer.
+        [10:01:00] You: Thanks.
+        [10:01:20] Speaker 1: Bye.
+        """
+        let segments = [segment("B", 0, 1.5), segment("A", 2, 45), segment("B", 50, 55.5),
+                        // B's longest segment lies under Alex's line, so it is not this label's.
+                        segment("B", 60, 75), segment("A", 76, 79), segment("B", 80, 83)]
+        #expect(sample(transcript, segments) == SpeakerVoiceSample(start: 50, seconds: 5.5))
+        #expect(sample(transcript, segments, label: "You", cluster: "A") == SpeakerVoiceSample(start: 76, seconds: 3),
+                "Alex's 43 s under Speaker 1's line are not his line's")
+    }
+
+    @Test("a voice sample is clipped to 8 s and to its line; stretches under 2 s give none")
+    func voiceSampleBounds() {
+        let transcript = "[10:00:00] Speaker 1: Long.\n[10:00:30] Speaker 2: Next."
+        #expect(sample(transcript, [segment("B", 3, 20)]) == SpeakerVoiceSample(start: 3, seconds: 8))
+        #expect(sample(transcript, [segment("B", 26, 40)]) == SpeakerVoiceSample(start: 26, seconds: 4),
+                "the part after Speaker 2's line starts is not Speaker 1's")
+        #expect(sample(transcript, [segment("B", 1, 2.5), segment("B", 10, 11.9)]) == nil)
+        #expect(sample(transcript, [segment("B", 1, 2.5), segment("B", 10, 12.5)]) == SpeakerVoiceSample(start: 10, seconds: 2.5))
+    }
 }
 
 @Suite("Speaker backfill one-on-one bootstrap")
@@ -166,6 +200,8 @@ struct SpeakerBackfillStoreTests {
     private static let me = ("Alex Example", "alex@example.test")
     private static let ada = ("Ada Lovelace", "ada@example.test")
     private static let grace = ("Grace Hopper", "grace@example.test")
+    private static let youSample = SpeakerVoiceSample(start: 0, seconds: 3.5)
+    private static let adaSample = SpeakerVoiceSample(start: 12, seconds: 8)
 
     /// A one-on-one with Ada, you set as yourself, its speakers recorded from the saved mix.
     private func backfilledOneOnOne(_ store: DictationStore, adaVoice: [Float] = Voice.voice(0)) throws -> (Int64, me: String, ada: String) {
@@ -173,8 +209,8 @@ struct SpeakerBackfillStoreTests {
         let me = try person(store, meetingID, Self.me.0)
         try store.setSelfPerson(me)
         try record(store, meetingID, observations: [
-            MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20),
-            MeetingSpeakerObservation(key: "Speaker 1", centroid: adaVoice, speechSeconds: 30),
+            MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20, sample: Self.youSample),
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: adaVoice, speechSeconds: 30, sample: Self.adaSample),
         ])
         return (meetingID, me, try person(store, meetingID, Self.ada.0))
     }
@@ -273,7 +309,9 @@ struct SpeakerBackfillStoreTests {
         try store.setSelfPerson(me)
         let first = try #require(try store.speakerBackfillQueue().first)
         #expect(try store.recordBackfillSpeakers(first, scan: .failed) == .recorded)
-        #expect(try proposal(store, meetingID, "Speaker 1")?.personID == ada, "the one-on-one needs no voice")
+        let voiceless = try #require(try proposal(store, meetingID, "Speaker 1"))
+        #expect(voiceless.personID == ada, "the one-on-one needs no voice")
+        #expect(!voiceless.hasVoice && voiceless.sample == nil, "no voice, nothing to play")
         #expect(try store.speakerBackfillQueue().map(\.meetingID) == [meetingID], "a failed scan is taken again")
 
         try store.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: "Speaker 1")
@@ -282,9 +320,10 @@ struct SpeakerBackfillStoreTests {
         #expect(retry.alignmentTranscript == Self.oneOnOne, "aligned under the speakers' own labels, names aside")
         #expect(try store.recordBackfillSpeakers(retry, scan: .voices([
             MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20),
-            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30, sample: Self.adaSample),
         ])) == .recorded)
         #expect(try store.voiceprintCount(personID: ada) == 1, "the accepted speaker's voice is enrolled once heard")
+        #expect(try proposal(store, meetingID, "Speaker 1")?.sample == Self.adaSample, "and can be played")
         #expect(try proposal(store, meetingID, "You")?.personID == me)
         #expect(try store.speakerBackfillQueue().isEmpty)
 
@@ -299,6 +338,80 @@ struct SpeakerBackfillStoreTests {
         #expect(try store.meetingSpeakers(meetingID: broken).map(\.speakerKey) == ["Speaker 1"])
     }
 
+    @Test("a speaker without a voice keeps no sample")
+    func voicelessRowHasNoSample() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.")
+        try record(store, meetingID, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: nil, speechSeconds: 30, sample: Self.adaSample),
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: Voice.voice(1), speechSeconds: 5, sample: Self.youSample),
+        ])
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
+        #expect(rows.allSatisfy { !$0.hasVoice && $0.sample == nil })
+    }
+
+    /// A meeting a qm.12 build backfilled: its speaker table without the sample columns, and
+    /// one row per label as that scan wrote it.
+    private func qm12Scan(
+        _ store: DictationStore, _ meetingID: Int64, _ rows: [(key: String, person: String?, assignment: String?)]
+    ) throws {
+        let transcript = try #require(try store.meeting(id: meetingID)?.rawTranscript)
+        try store.withChatDatabase { db in
+            try DictationStore.voiceExecute("""
+                CREATE TABLE IF NOT EXISTS muesli_meeting_speakers (
+                    meeting_id INTEGER NOT NULL, speaker_key TEXT NOT NULL, label TEXT NOT NULL, channel TEXT NOT NULL,
+                    embedding BLOB, speech_seconds REAL NOT NULL, person_id TEXT, assigned_by TEXT, score REAL,
+                    embedder TEXT NOT NULL, line_refs TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL,
+                    PRIMARY KEY (meeting_id, speaker_key))
+                """, db: db)
+            for row in rows {
+                let refs = MeetingSpeakerRewrite.lines(of: row.key, in: transcript)
+                try DictationStore.voiceExecute("""
+                    INSERT INTO muesli_meeting_speakers
+                        (meeting_id, speaker_key, label, channel, embedding, speech_seconds, person_id, assigned_by, embedder, line_refs, updated_at)
+                    VALUES (?, ?, ?, 'mix', ?, 30, ?, ?, ?, ?, 0)
+                    """, [.integer(meetingID), .text(row.key), .text(row.key),
+                          .blob(SpeakerVoiceVector.encode(Voice.voice(row.key == "You" ? 3 : 0))),
+                          row.person.map { .text($0) } ?? .null, row.assignment.map { .text($0) } ?? .null,
+                          .text(DictationStore.speakerEmbedder), .text(try DictationStore.encodedLineRefs(refs))], db: db)
+            }
+        }
+    }
+
+    @Test("meetings a qm.12 build scanned without samples are scanned once more, unless Alex already accepted or rejected one")
+    func samplelessScansAreRedoneOnce() throws {
+        let store = try makeStore()
+        let unreviewed = try makeMeeting(store, transcript: Self.oneOnOne, invite: [Self.me, Self.ada])
+        let me = try person(store, unreviewed, Self.me.0)
+        let ada = try person(store, unreviewed, Self.ada.0)
+        let accepted = try makeMeeting(store, transcript: Self.oneOnOne)
+        let rejected = try makeMeeting(store, transcript: Self.oneOnOne)
+        try qm12Scan(store, unreviewed, [("You", me, "backfill"), ("Speaker 1", ada, "backfill")])
+        try qm12Scan(store, accepted, [("You", nil, nil), ("Speaker 1", ada, "confirmed")])
+        try qm12Scan(store, rejected, [("You", nil, nil), ("Speaker 1", ada, "rejected")])
+        let gone = try makeMeeting(store, transcript: Self.oneOnOne)
+        try qm12Scan(store, gone, [("You", nil, nil), ("Speaker 1", nil, nil)])
+        try store.setSelfPerson(me)
+        #expect(try store.speakerBackfillReview().filter { $0.meetingID == unreviewed }.allSatisfy { $0.sample == nil },
+                "no sample was stored, and none is guessed")
+
+        let queued = try store.speakerBackfillQueue()
+        #expect(queued.map(\.meetingID) == [unreviewed, gone])
+        // The recording is gone now: the rescan finds no voice, so still no sample.
+        #expect(try store.recordBackfillSpeakers(try #require(queued.last), scan: .voices([])) == .recorded)
+        let rescan = try #require(queued.first)
+        #expect(try store.recordBackfillSpeakers(rescan, scan: .voices([
+            MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20, sample: Self.youSample),
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30, sample: Self.adaSample),
+        ])) == .recorded)
+        let review = try store.speakerBackfillReview().filter { $0.meetingID == unreviewed }
+        #expect(review.map(\.sample) == [Self.adaSample, Self.youSample])
+        #expect(review.map(\.personID) == [ada, me] && review.allSatisfy(\.isChecked), "its proposals stand")
+        #expect(try store.speakerBackfillQueue().isEmpty, "once")
+        #expect(try proposal(store, accepted, "Speaker 1")?.isApplied == true)
+    }
+
     @Test("a one-on-one proposes its other invitee, checked, and your own voice; nothing changes until accepted")
     func oneOnOneProposal() throws {
         let store = try makeStore()
@@ -308,6 +421,7 @@ struct SpeakerBackfillStoreTests {
         #expect(review.map(\.personID) == [ada, me])
         #expect(review.map(\.kind) == [.oneOnOne, .ownVoice])
         #expect(review.allSatisfy { $0.isChecked })
+        #expect(review.map(\.sample) == [Self.adaSample, Self.youSample], "each plays where the scan heard its voice")
         #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.oneOnOne)
         #expect(try store.voiceprintCount(personID: ada) == 0)
     }
@@ -439,7 +553,7 @@ struct SpeakerBackfillChecksTests {
         SpeakerBackfillProposal(
             meetingID: 1, meetingTitle: "Synthetic", meetingStart: nil, speakerKey: key, label: key, personID: personID,
             personName: personID, score: score, kind: .voiceMatch, isChecked: checked, isApplied: applied,
-            speechSeconds: 30, recordingPath: nil, sampleOffset: nil
+            speechSeconds: 30, hasVoice: true, recordingPath: nil, sample: nil
         )
     }
 
