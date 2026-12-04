@@ -108,6 +108,33 @@ public enum MeetingSpeakerAligner {
         }
     }
 
+    /// The longest a voice sample plays.
+    public static let maximumSampleSeconds: Double = 8
+    /// A stretch shorter than this is too short to tell a voice by; such a label gets no sample.
+    public static let minimumSampleSeconds: Double = 2
+
+    /// Where to hear `label`'s voice: the longest stretch of `cluster`'s own diarized speech
+    /// that lies within the label's lines (each line runs as in `align`), so the sample plays
+    /// the label's speaker and never a neighbour talking after a short remark. Clipped to
+    /// `maximumSampleSeconds`; nil when no stretch reaches `minimumSampleSeconds`.
+    public static func voiceSample(
+        label: String, cluster: String, transcript: String, timelineStart: Date, segments: [Segment],
+        timeZone: TimeZone = .current
+    ) -> SpeakerVoiceSample? {
+        let spans = timedLines(transcript: transcript, timelineStart: timelineStart, timeZone: timeZone)
+            .filter { $0.label == label && $0.end > $0.offset }
+        var best: (start: Double, seconds: Double)?
+        for segment in segments where segment.cluster == cluster {
+            for span in spans {
+                let start = max(segment.start, span.offset)
+                let seconds = min(segment.end, span.end) - start
+                if seconds > (best?.seconds ?? 0) { best = (start, seconds) }
+            }
+        }
+        guard let best, best.seconds >= minimumSampleSeconds else { return nil }
+        return SpeakerVoiceSample(start: best.start, seconds: min(best.seconds, maximumSampleSeconds))
+    }
+
     /// A label that stands for one voice: "You", "Speaker N" or "Local speaker N".
     public static func isVoiceLabel(_ label: String) -> Bool {
         MeetingSpeakerLabels.isDiarizedLabel(label) || label.localizedCaseInsensitiveCompare("You") == .orderedSame

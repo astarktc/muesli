@@ -39,6 +39,9 @@ public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
     /// (`MeetingSpeakerRewrite.LineRef`).
     public let lineRefs: [MeetingSpeakerRewrite.LineRef]
     public let hasVoice: Bool
+    /// Where in the meeting's saved recording the voice is heard alone; only with a voice, and
+    /// only when the scan that heard it stored one (`MeetingSpeakerAligner.voiceSample`).
+    public let sample: SpeakerVoiceSample?
 
     public var id: String { speakerKey }
     /// Times of this speaker's lines, each once, in transcript order.
@@ -110,7 +113,7 @@ public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
             meetingID: meetingID, speakerKey: speakerKey, label: label, channel: channel, speechSeconds: speechSeconds,
             personID: keepsPerson ? personID : nil, personName: keepsPerson ? personName : nil,
             assignment: keepsPerson ? assignment : nil, score: keepsPerson ? score : nil,
-            lineRefs: lineRefs, hasVoice: hasVoice
+            lineRefs: lineRefs, hasVoice: hasVoice, sample: sample
         )
     }
 }
@@ -616,13 +619,27 @@ extension DictationStore {
     ) throws {
         let centroid = observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds
             ? observation.centroid.flatMap(SpeakerVoiceVector.normalized) : nil
+        // A sample plays the voice; without one kept there is nothing to hear.
+        let sample = centroid == nil ? nil : observation.sample
         try voiceExecute("""
             INSERT INTO \(meetingSpeakersTable)
-                (meeting_id, speaker_key, label, channel, embedding, speech_seconds, embedder, line_refs, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (meeting_id, speaker_key, label, channel, embedding, speech_seconds, embedder, line_refs, updated_at,
+                 sample_start, sample_seconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [.integer(meetingID), .text(observation.key), .text(observation.key), .text(channel),
                   centroid.map { .blob(SpeakerVoiceVector.encode($0)) } ?? .null, .real(observation.speechSeconds),
-                  .text(speakerEmbedder), .text(try encodedLineRefs(lineRefs)), .real(now.timeIntervalSince1970)], db: db)
+                  .text(speakerEmbedder), .text(try encodedLineRefs(lineRefs)), .real(now.timeIntervalSince1970),
+                  sample.map { .real($0.start) } ?? .null, sample.map { .real($0.seconds) } ?? .null], db: db)
+    }
+
+    /// Stores where a row's voice can be heard (`SpeakerVoiceSample`).
+    static func storeVoiceSample(
+        _ sample: SpeakerVoiceSample?, meetingID: Int64, speakerKey: String, db: OpaquePointer?
+    ) throws {
+        try voiceExecute("""
+            UPDATE \(meetingSpeakersTable) SET sample_start = ?, sample_seconds = ? WHERE meeting_id = ? AND speaker_key = ?
+            """, [sample.map { .real($0.start) } ?? .null, sample.map { .real($0.seconds) } ?? .null,
+                  .integer(meetingID), .text(speakerKey)], db: db)
     }
 
     static func encodedLineRefs(_ lineRefs: [MeetingSpeakerRewrite.LineRef]) throws -> String {
@@ -643,7 +660,7 @@ extension DictationStore {
         let renamed = observations.map { observation in
             series.number(observation.key).map {
                 MeetingSpeakerObservation(key: series.label($0 + offset), centroid: observation.centroid,
-                                          speechSeconds: observation.speechSeconds)
+                                          speechSeconds: observation.speechSeconds, sample: observation.sample)
             } ?? observation
         }
         return (transcript, renamed)
@@ -818,6 +835,8 @@ extension DictationStore {
                 embedder TEXT NOT NULL,
                 line_refs TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL,
+                sample_start REAL,
+                sample_seconds REAL,
                 PRIMARY KEY (meeting_id, speaker_key)
             )
             """, db: db)
@@ -834,6 +853,38 @@ extension DictationStore {
                 updated_at REAL NOT NULL
             )
             """, db: db)
+        try addSampleColumns(db: db)
+    }
+
+    /// A table created before voice samples were stored gains their columns here, the
+    /// one time, and every meeting a backfill scan left with no row Alex has decided on goes
+    /// back into the backfill queue once to store them: marked as a failed scan, so it is
+    /// scanned again through the retry path (aligned under its rows' keys; rows and proposals
+    /// kept; `SpeakerBackfillPolicy.maximumScanFailures` tries) and leaves the queue after its
+    /// first good scan, whether or not that scan finds a voice to sample. Meetings with a row
+    /// accepted, rejected, named by hand or named automatically stay as they are, without
+    /// samples. Call inside a transaction.
+    static func addSampleColumns(db: OpaquePointer?) throws {
+        guard try speakerTableExists(db: db), try !hasSampleColumns(db: db) else { return }
+        try voiceExecute("ALTER TABLE \(meetingSpeakersTable) ADD COLUMN sample_start REAL", db: db)
+        try voiceExecute("ALTER TABLE \(meetingSpeakersTable) ADD COLUMN sample_seconds REAL", db: db)
+        try voiceExecute("""
+            CREATE TABLE IF NOT EXISTS \(scanFailuresTable) (
+                meeting_id INTEGER PRIMARY KEY,
+                failures INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """, db: db)
+        try voiceExecute("""
+            INSERT OR IGNORE INTO \(scanFailuresTable) (meeting_id, failures, updated_at)
+            SELECT meeting_id, 1, ? FROM \(meetingSpeakersTable) GROUP BY meeting_id
+            HAVING SUM(channel != ?) = 0 AND SUM(COALESCE(assigned_by, '') IN ('manual', 'auto', 'confirmed', 'rejected')) = 0
+            """, [.real(Date().timeIntervalSince1970), .text(mixChannel)], db: db)
+    }
+
+    static func hasSampleColumns(db: OpaquePointer?) throws -> Bool {
+        try !voiceRows("SELECT 1 FROM pragma_table_info(?) WHERE name = 'sample_start'",
+                       [.text(meetingSpeakersTable)], db: db) { _ in true }.isEmpty
     }
 
     static func speakerTableExists(db: OpaquePointer?) throws -> Bool {
@@ -847,14 +898,18 @@ extension DictationStore {
 
     static func speakerRows(meetingID: Int64, db: OpaquePointer?) throws -> [MeetingSpeaker] {
         guard try speakerTableExists(db: db) else { return [] }
+        let sampleColumns = try hasSampleColumns(db: db) ? "sample_start, sample_seconds" : "NULL, NULL"
         let rows = try voiceRows("""
             SELECT speaker_key, label, channel, speech_seconds, person_id, assigned_by, score, line_refs,
-                   embedding IS NOT NULL
+                   embedding IS NOT NULL, \(sampleColumns)
             FROM \(meetingSpeakersTable) WHERE meeting_id = ?
             """, [.integer(meetingID)], db: db) { row in
             (key: row.text(0) ?? "", label: row.text(1) ?? "", channel: row.text(2) ?? "", seconds: row.double(3),
              person: row.text(4), assignment: row.text(5).flatMap(MeetingSpeaker.Assignment.init(rawValue:)),
-             score: row.optionalDouble(6), lineRefs: row.text(7) ?? "[]", hasVoice: row.int(8) != 0)
+             score: row.optionalDouble(6), lineRefs: row.text(7) ?? "[]", hasVoice: row.int(8) != 0,
+             sample: row.optionalDouble(9).flatMap { start in
+                 row.optionalDouble(10).map { SpeakerVoiceSample(start: start, seconds: $0) }
+             })
         }
         var speakers: [MeetingSpeaker] = []
         for row in rows {
@@ -866,7 +921,7 @@ extension DictationStore {
             speakers.append(MeetingSpeaker(
                 meetingID: meetingID, speakerKey: row.key, label: row.label, channel: row.channel,
                 speechSeconds: row.seconds, personID: person, personName: name, assignment: row.assignment,
-                score: row.score, lineRefs: lineRefs, hasVoice: row.hasVoice
+                score: row.score, lineRefs: lineRefs, hasVoice: row.hasVoice, sample: row.sample
             ))
         }
         return speakers.sorted { speakerOrder($0.speakerKey) < speakerOrder($1.speakerKey) }

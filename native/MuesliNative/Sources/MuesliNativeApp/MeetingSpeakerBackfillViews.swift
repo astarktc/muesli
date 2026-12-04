@@ -271,18 +271,17 @@ struct SpeakerBackfillChecks: Equatable {
 @MainActor
 final class VoiceSamplePlayer {
     static let shared = VoiceSamplePlayer()
-    static let sampleSeconds: TimeInterval = 8
     private var player: AVAudioPlayer?
     private var stopTask: Task<Void, Never>?
 
-    func play(path: String, at offset: Double) {
+    func play(path: String, sample: SpeakerVoiceSample) {
         stop()
         guard let player = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)) else { return }
-        player.currentTime = max(0, min(offset, player.duration - 1))
+        player.currentTime = max(0, min(sample.start, player.duration - 1))
         player.play()
         self.player = player
         stopTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.sampleSeconds))
+            try? await Task.sleep(for: .seconds(sample.seconds))
             guard !Task.isCancelled else { return }
             self?.stop()
         }
@@ -464,6 +463,10 @@ struct SpeakerBackfillSheet: View {
                 Text("\(proposal.label) → \(Self.target(proposal))").font(MuesliTheme.callout())
                 Text(Self.detail(proposal)).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
                     .lineLimit(1)
+                if !proposal.hasVoice {
+                    Text("no voice found in the recording; proposed from the invite")
+                        .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+                }
             }
             Spacer()
             playButton(proposal)
@@ -473,12 +476,13 @@ struct SpeakerBackfillSheet: View {
         .controlSize(.small)
     }
 
+    /// Plays the stretch the scan stored for this voice, and only that: no voice, no sample.
     @ViewBuilder
     private func playButton(_ proposal: SpeakerBackfillProposal) -> some View {
-        if let path = proposal.recordingPath, let offset = proposal.sampleOffset, FileManager.default.fileExists(atPath: path) {
-            Button { VoiceSamplePlayer.shared.play(path: path, at: offset) } label: { Image(systemName: "play.circle") }
+        if let path = proposal.recordingPath, let sample = proposal.sample, FileManager.default.fileExists(atPath: path) {
+            Button { VoiceSamplePlayer.shared.play(path: path, sample: sample) } label: { Image(systemName: "play.circle") }
                 .buttonStyle(.plain)
-                .help("Play \(Int(VoiceSamplePlayer.sampleSeconds)) s of this voice")
+                .help("Play \(Int(sample.seconds.rounded())) s of this voice")
         }
     }
 
