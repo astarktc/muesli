@@ -627,7 +627,8 @@ are biometric: they stay in this Mac's `muesli.db`, Send never carries either
 table, and nothing here enters CloudKit, telemetry, exports or logs. A purge
 sweep at launch and after a meeting delete or "Clear all meetings" removes
 speaker rows of deleted or missing meetings and exemplars whose person no
-longer exists; "Forget voice" deletes a person's exemplars.
+longer exists; "Forget voice" deletes every exemplar stored for a person,
+merged people's and any embedder's included, and its dialog states that count.
 
 `muesli_speaker_self` (one row, created the same way: `person_id`,
 `updated_at`) records which `meeting_people` person is "you" on this Mac. It is
