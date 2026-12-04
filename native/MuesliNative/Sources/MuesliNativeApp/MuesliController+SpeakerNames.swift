@@ -97,8 +97,9 @@ extension MuesliController {
         return transcript
     }
 
-    func voiceprintCount(personID: String) async -> Int {
-        (try? await onSpeakerStore { try $0.voiceprintCount(personID: personID) }) ?? 0
+    /// How many voices "Forget voice" would delete for the person.
+    func storedVoiceprintCount(personID: String) async -> Int {
+        (try? await onSpeakerStore { try $0.storedVoiceprintCount(personID: personID) }) ?? 0
     }
 
     /// "Forget voice": deletes the person's exemplars.
