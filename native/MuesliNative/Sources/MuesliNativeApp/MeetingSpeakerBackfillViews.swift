@@ -432,6 +432,7 @@ struct SpeakerBackfillSheet: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 6) {
                 section("One-on-ones", group([.oneOnOne]))
+                section("One-on-ones: possibly the same person", group([.oneOnOnePossiblySame]))
                 section("Your voice", group([.ownVoice, .ownVoiceInRoom]))
                 section("Voice matches", group([.voiceMatch]))
                 appliedSection
@@ -513,7 +514,7 @@ struct SpeakerBackfillSheet: View {
         switch proposal.kind {
         case .ownVoice: return "your voice"
         case .ownVoiceInRoom: return "You"
-        case .oneOnOne, .voiceMatch: return proposal.personName ?? "?"
+        case .oneOnOne, .oneOnOnePossiblySame, .voiceMatch: return proposal.personName ?? "?"
         }
     }
 
@@ -527,6 +528,7 @@ struct SpeakerBackfillSheet: View {
         if let talk = MeetingSpeakersButton.talkTime(proposal.speechSeconds) { parts.append(talk) }
         if let score = proposal.score { parts.append(String(format: "match %.2f", score)) }
         if proposal.kind == .oneOnOne { parts.append("one-on-one invite") }
+        if proposal.kind == .oneOnOnePossiblySame { parts.append("one-on-one invite · possibly the same person") }
         return parts.joined(separator: " · ")
     }
 }
