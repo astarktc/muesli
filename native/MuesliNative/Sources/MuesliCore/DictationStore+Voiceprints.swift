@@ -14,6 +14,9 @@ public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
         case confirmed
         /// A weaker voice match offered for confirmation; the transcript keeps the label.
         case suggested
+        /// Proposed by the backfill of past meetings and checked for acceptance (a one-on-one,
+        /// your own lines, or a strong match); the transcript keeps the label until accepted.
+        case backfill
         /// A match Alex undid or rejected; `personID` is the person to not offer again.
         case rejected
     }
@@ -39,6 +42,8 @@ public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
     public var id: String { speakerKey }
     /// The transcript shows this row's person.
     public var isNamed: Bool { assignment == .manual || assignment == .auto || assignment == .confirmed }
+    /// A person is offered for confirmation; the transcript keeps the label.
+    public var isProposal: Bool { assignment == .suggested || assignment == .backfill }
 }
 
 /// Who a speaker is being named as.
@@ -187,7 +192,7 @@ extension DictationStore {
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
                 let speaker = ResolvedSpeaker(key: row.speakerKey, label: row.label, channel: row.channel, lineTimes: row.lineTimes)
                 let lineTimes = try relabel(speaker, to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
-                let wasMatch = row.assignment == .auto || row.assignment == .suggested
+                let wasMatch = row.assignment == .auto || row.assignment == .suggested || row.assignment == .backfill
                 try Self.upsertSpeaker(
                     meetingID: meetingID, key: row.speakerKey, label: row.speakerKey, channel: row.channel,
                     personID: wasMatch ? row.personID : nil, assignment: wasMatch ? .rejected : nil,
@@ -245,16 +250,17 @@ extension DictationStore {
         }
     }
 
-    /// Confirms an automatic or suggested match: the speaker keeps (or, for a suggestion, takes)
-    /// the person's name as `nameLabel`, and its voice becomes an exemplar of the person.
+    /// Confirms an automatic, suggested or backfill match: the speaker keeps (or, for a
+    /// proposal, takes) the person's name as `nameLabel` ("You" for you), and its voice becomes
+    /// an exemplar of the person.
     public func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String, now: Date = Date()) throws {
-        guard MeetingSpeakerLabels.isNameLabel(nameLabel) else { throw MeetingSpeakerNamingError.invalidName }
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 guard try Self.speakerTableExists(db: db),
                       let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
-                      row.assignment == .auto || row.assignment == .suggested, let personID = row.personID
+                      [.auto, .suggested, .backfill].contains(row.assignment), let personID = row.personID
                 else { throw MeetingSpeakerNamingError.speakerNotFound }
+                guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
                 var lineTimes = row.lineTimes
                 if row.label != nameLabel {
@@ -452,7 +458,7 @@ extension DictationStore {
                          [.integer(meetingID), .text(speakerKey)], db: db)
     }
 
-    private static func insertObservedSpeaker(
+    static func insertObservedSpeaker(
         _ observation: MeetingSpeakerObservation, meetingID: Int64, channel: String, lineTimes: [String],
         now: Date, db: OpaquePointer?
     ) throws {
@@ -521,7 +527,7 @@ extension DictationStore {
     /// Rewrites the speaker's line prefixes from its current label to `newLabel` and writes the
     /// transcript back. While another speaker of the meeting shares the current label, only the
     /// speaker's own lines (`lineTimes`) change. Returns the speaker's line times afterwards.
-    private func relabel(
+    func relabel(
         _ speaker: ResolvedSpeaker, to newLabel: String, meetingID: Int64, transcript: String, db: OpaquePointer?
     ) throws -> [String] {
         let others = try Self.speakerRows(meetingID: meetingID, db: db)
@@ -538,7 +544,7 @@ extension DictationStore {
     }
 
     /// The transcript of a meeting that is neither deleted nor still recording or processing.
-    private static func editableTranscript(meetingID: Int64, db: OpaquePointer?) throws -> String {
+    static func editableTranscript(meetingID: Int64, db: OpaquePointer?) throws -> String {
         guard let meeting = try voiceRows(
             "SELECT raw_transcript, meeting_status FROM meetings WHERE id = ? AND deleted_at IS NULL",
             [.integer(meetingID)], db: db, map: { ($0.text(0) ?? "", $0.text(1) ?? "") }
@@ -559,6 +565,13 @@ extension DictationStore {
              .real(Date().timeIntervalSince1970), .integer(meetingID)],
             db: db
         )
+    }
+
+    /// A name label, or "You" for the person who is you.
+    static func isAcceptableLabel(_ label: String, for personID: String, db: OpaquePointer?) throws -> Bool {
+        if MeetingSpeakerLabels.isNameLabel(label) { return true }
+        guard label == selfLabel, let me = try selfPersonID(db: db) else { return false }
+        return try resolvedPersonID(personID, db: db) == me
     }
 
     static func createSpeakerTables(db: OpaquePointer?) throws {
@@ -593,6 +606,12 @@ extension DictationStore {
                 line_times TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (meeting_id, speaker_key)
+            )
+            """, db: db)
+        try voiceExecute("""
+            CREATE TABLE IF NOT EXISTS \(speakerSelfTable) (
+                person_id TEXT NOT NULL,
+                updated_at REAL NOT NULL
             )
             """, db: db)
     }
