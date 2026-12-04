@@ -384,6 +384,12 @@ extension DictationStore {
         }
     }
 
+    /// How many exemplar voices "Forget voice" deletes for the person: every one stored for
+    /// them, merged people's included, past the cap they are matched by.
+    public func storedVoiceprintCount(personID: String) throws -> Int {
+        try withChatDatabase { db in try Self.storedVoiceprintIDs(personID: personID, db: db).count }
+    }
+
     /// "Forget voice": deletes every exemplar of the person (merges resolved). Their names in
     /// transcripts and the meetings' speaker rows stay.
     @discardableResult
@@ -391,13 +397,25 @@ extension DictationStore {
         try withChatDatabase { db in
             guard try Self.tableExists(Self.voiceprintsTable, db: db) else { return 0 }
             return try Self.voiceTransaction(db: db) {
-                let person = try Self.resolvedPersonID(personID, db: db)
-                let ids = try Self.exemplarRows(db: db).filter { $0.personID == person }.map(\.id)
+                let ids = try Self.storedVoiceprintIDs(personID: personID, db: db)
                 for id in ids {
                     try Self.voiceExecute("DELETE FROM \(Self.voiceprintsTable) WHERE id = ?", [.integer(id)], db: db)
                 }
                 return ids.count
             }
+        }
+    }
+
+    /// Every exemplar stored for the person, merges resolved, whatever its embedder: what
+    /// "Forget voice" deletes and its dialog counts.
+    private static func storedVoiceprintIDs(personID: String, db: OpaquePointer?) throws -> [Int64] {
+        guard try tableExists(voiceprintsTable, db: db) else { return [] }
+        let person = try resolvedPersonID(personID, db: db)
+        let rows = try voiceRows("SELECT id, person_id FROM \(voiceprintsTable) ORDER BY id", db: db) { ($0.int(0), $0.text(1) ?? "") }
+        var resolved: [String: String] = [:]
+        return try rows.compactMap { id, stored in
+            if resolved[stored] == nil { resolved[stored] = try resolvedPersonID(stored, db: db) }
+            return resolved[stored] == person ? id : nil
         }
     }
 

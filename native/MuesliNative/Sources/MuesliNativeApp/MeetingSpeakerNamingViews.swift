@@ -94,7 +94,7 @@ final class MeetingSpeakerNamingModel {
     func askToForgetVoice(of speaker: MeetingSpeaker) {
         guard let personID = speaker.personID else { return }
         Task {
-            let count = await controller.voiceprintCount(personID: personID)
+            let count = await controller.storedVoiceprintCount(personID: personID)
             forgetTarget = (personID, speaker.personName ?? speaker.label, count)
         }
     }
