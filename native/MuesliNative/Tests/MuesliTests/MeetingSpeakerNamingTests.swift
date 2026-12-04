@@ -176,6 +176,71 @@ struct MeetingSpeakerNamingTests {
         }
     }
 
+    /// Writes the transcript column the way Send's receiver replaces a meeting: straight into
+    /// `meetings`, past every store method of ours.
+    private func replaceTranscriptDirectly(_ store: DictationStore, _ meetingID: Int64, _ transcript: String) throws {
+        try store.withChatDatabase { db in
+            var statement: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, "UPDATE meetings SET raw_transcript = ? WHERE id = ?", -1, &statement, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_text(statement, 1, transcript, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_int64(statement, 2, meetingID)
+            #expect(sqlite3_step(statement) == SQLITE_DONE)
+        }
+    }
+
+    @Test("a Send Replace that brings the labels back leaves the speaker unnamed, with its lines")
+    func sendReplaceRevertsName() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store)
+        let ada = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+
+        try replaceTranscriptDirectly(store, meetingID, Self.transcript)
+        let row = try #require(try store.meetingSpeakers(meetingID: meetingID).first)
+        #expect(row.label == "Speaker 1" && row.personID == nil && row.assignment == nil)
+        #expect(row.lineTimes == ["10:00:02", "10:00:07"])
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript.contains("[10:00:07] Ada Lovelace: Back to one.") == true)
+    }
+
+    @Test("Edit Transcript: a retyped line stays the speaker's, a relabelled speaker loses its name, a deleted one is gone")
+    func editTranscript() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store)
+        let ada = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
+        let grace = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Grace Hopper"))
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 12", personID: grace, nameLabel: "Grace Hopper")
+        let named = try #require(try store.meeting(id: meetingID)?.rawTranscript)
+
+        // A typo fixed in Ada's last line; Grace's line given another name by hand.
+        let edited = named
+            .replacingOccurrences(of: "Ada Lovelace: Back to one.", with: "Ada Lovelace: Back to number one.")
+            .replacingOccurrences(of: "Grace Hopper: Hello", with: "Alan Turing: Hello")
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: edited)
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.label) == ["Ada Lovelace", "Alan Turing"])
+        #expect(rows.map(\.personID) == [ada, nil] && rows.map(\.assignment) == [.manual, nil])
+        try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == """
+        [10:00:00] You: Shall we start?
+        [10:00:02] Speaker 1: Yes. Speaker 12: was my old label.
+        [10:00:05] Alan Turing: Hello from twelve.
+        [10:00:07] Speaker 1: Back to number one.
+        Speaker 1: an untimestamped line
+        """)
+
+        // The relabelled line deleted: that speaker has no line left, and unnaming it fails.
+        let unnamed = try #require(try store.meeting(id: meetingID)?.rawTranscript)
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: unnamed
+            .replacingOccurrences(of: "[10:00:05] Alan Turing: Hello from twelve.\n", with: ""))
+        #expect(try store.meetingSpeakers(meetingID: meetingID).map(\.speakerKey) == ["Speaker 1"])
+        #expect(throws: MeetingSpeakerNamingError.speakerNotFound) {
+            try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 12")
+        }
+    }
+
     @Test("a meeting still recording cannot be renamed, and an invalid name is refused")
     func refusals() throws {
         let store = try makeStore()

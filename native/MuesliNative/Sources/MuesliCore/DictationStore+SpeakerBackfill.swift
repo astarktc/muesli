@@ -181,7 +181,10 @@ extension DictationStore {
                     SELECT DISTINCT s.meeting_id FROM \(Self.meetingSpeakersTable) s JOIN meetings m ON m.id = s.meeting_id
                     WHERE s.channel = ? AND m.deleted_at IS NULL
                     """, [.text(Self.mixChannel)], db: db) { $0.int(0) }
-                for meetingID in meetings { try Self.proposeBackfill(meetingID: meetingID, now: now, db: db) }
+                for meetingID in meetings {
+                    try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
+                    try Self.proposeBackfill(meetingID: meetingID, now: now, db: db)
+                }
             }
         }
     }
@@ -207,7 +210,7 @@ extension DictationStore {
                     MeetingSpeakerAligner.timedLines(transcript: transcript,
                                                      timelineStart: Self.timelineStart(startTime: $0, source: source))
                 } ?? []
-                return try Self.speakerRows(meetingID: meetingID, db: db).compactMap { row -> SpeakerBackfillProposal? in
+                return try Self.currentSpeakerRows(meetingID: meetingID, db: db).compactMap { row -> SpeakerBackfillProposal? in
                     guard row.channel == Self.mixChannel, let personID = row.personID,
                           let assignment = row.assignment, [.backfill, .suggested, .confirmed].contains(assignment)
                     else { return nil }
@@ -231,7 +234,7 @@ extension DictationStore {
     /// `invalidName` when the person's name makes no label; name the speaker by hand then.
     public func acceptMeetingSpeakerProposal(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
         let (personID, label) = try withChatDatabase { db -> (String, String) in
-            guard let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
+            guard let row = try Self.currentSpeakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
                   row.assignment == .backfill || row.assignment == .suggested, let personID = row.personID
             else { throw MeetingSpeakerNamingError.speakerNotFound }
             if personID == (try Self.selfPersonID(db: db)) { return (personID, Self.selfLabel) }
@@ -255,6 +258,7 @@ extension DictationStore {
     public func undoSpeakerBackfill(meetingID: Int64, now: Date = Date()) throws {
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
+                try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 for row in try Self.speakerRows(meetingID: meetingID, db: db)
                 where row.channel == Self.mixChannel && row.assignment == .confirmed {
                     if row.label != row.speakerKey {

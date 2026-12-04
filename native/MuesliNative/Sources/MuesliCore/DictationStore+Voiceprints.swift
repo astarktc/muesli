@@ -61,6 +61,58 @@ public struct MeetingSpeaker: Identifiable, Equatable, Sendable {
         if let line { return sharing.first { $0.lineRefs.contains(line) } }
         return sharing.count == 1 ? sharing.first : nil
     }
+
+    /// The rows as `transcript` has them now. Another writer (Edit Transcript, Send's Replace,
+    /// a sync) may have replaced the transcript under them, and a row must never claim a line
+    /// it does not carry:
+    /// - a row keeps the lines that still carry its label;
+    /// - a line whose text changed (so it no longer resolves) is found again at its timestamp
+    ///   when it is the label's only lost line there and exactly one unclaimed line there
+    ///   carries the label;
+    /// - a row whose remaining lines all carry one other label follows them: that label, with
+    ///   no person (the transcript no longer shows its name; its own key reads as unnamed);
+    /// - any other row, with no line left or lines under several labels, is gone.
+    public static func reconciled(_ rows: [MeetingSpeaker], transcript: String) -> [MeetingSpeaker] {
+        let lines = MeetingSpeakerRewrite.prefixedLines(in: transcript)
+        let labelOf = Dictionary(lines.map { ($0.ref, $0.label) }, uniquingKeysWith: { first, _ in first })
+        let order = Dictionary(lines.enumerated().map { ($1.ref, $0) }, uniquingKeysWith: { first, _ in first })
+        var kept = rows.map { row in row.lineRefs.filter { labelOf[$0] == row.label } }
+        var claimed = Set(kept.joined())
+        for label in Set(rows.map(\.label)) {
+            var vanished: [String: [Int]] = [:]
+            for index in rows.indices where rows[index].label == label {
+                for ref in rows[index].lineRefs where labelOf[ref] == nil {
+                    vanished[ref.timestamp, default: []].append(index)
+                }
+            }
+            for (timestamp, owners) in vanished where owners.count == 1 {
+                let free = lines.filter { $0.label == label && $0.ref.timestamp == timestamp && !claimed.contains($0.ref) }
+                guard free.count == 1, let line = free.first else { continue }
+                kept[owners[0]].append(line.ref)
+                claimed.insert(line.ref)
+            }
+        }
+        return rows.indices.compactMap { index in
+            let row = rows[index]
+            if !kept[index].isEmpty {
+                let refs = kept[index].sorted { (order[$0] ?? 0) < (order[$1] ?? 0) }
+                return refs == row.lineRefs ? row : row.with(label: row.label, lineRefs: refs, keepsPerson: true)
+            }
+            let remaining = row.lineRefs.filter { labelOf[$0] != nil }
+            guard let label = remaining.first.flatMap({ labelOf[$0] }),
+                  remaining.allSatisfy({ labelOf[$0] == label }) else { return nil }
+            return row.with(label: label, lineRefs: remaining, keepsPerson: false)
+        }
+    }
+
+    private func with(label: String, lineRefs: [MeetingSpeakerRewrite.LineRef], keepsPerson: Bool) -> MeetingSpeaker {
+        MeetingSpeaker(
+            meetingID: meetingID, speakerKey: speakerKey, label: label, channel: channel, speechSeconds: speechSeconds,
+            personID: keepsPerson ? personID : nil, personName: keepsPerson ? personName : nil,
+            assignment: keepsPerson ? assignment : nil, score: keepsPerson ? score : nil,
+            lineRefs: lineRefs, hasVoice: hasVoice
+        )
+    }
 }
 
 /// Who a speaker is being named as.
@@ -104,9 +156,10 @@ extension DictationStore {
 
     // MARK: - Reads
 
-    /// The meeting's speakers in key order; empty when the table does not exist yet.
+    /// The meeting's speakers in key order, as its transcript has them now
+    /// (`MeetingSpeaker.reconciled`); empty when the table does not exist yet.
     public func meetingSpeakers(meetingID: Int64) throws -> [MeetingSpeaker] {
-        try withChatDatabase { db in try Self.speakerRows(meetingID: meetingID, db: db) }
+        try withChatDatabase { db in try Self.currentSpeakerRows(meetingID: meetingID, db: db) }
     }
 
     /// The meeting's people (not removed), one entry per person, for the naming picker.
@@ -184,6 +237,7 @@ extension DictationStore {
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 try Self.createSpeakerTables(db: db)
+                try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 guard try !Self.voiceRows("SELECT 1 FROM meeting_people WHERE id = ?", [.text(personID)], db: db) { _ in true }.isEmpty
                 else { throw MeetingSpeakerNamingError.personNotFound }
                 // A name, or "You" for you ("This is me").
@@ -206,6 +260,7 @@ extension DictationStore {
     public func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
+                try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 guard try Self.speakerTableExists(db: db),
                       let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey })
                 else { throw MeetingSpeakerNamingError.speakerNotFound }
@@ -273,6 +328,7 @@ extension DictationStore {
     public func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String, now: Date = Date()) throws {
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
+                try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 guard try Self.speakerTableExists(db: db),
                       let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
                       [.auto, .suggested, .backfill].contains(row.assignment), let personID = row.personID
@@ -570,6 +626,51 @@ extension DictationStore {
         if result.transcript != transcript {
             try writeTranscript(result.transcript, meetingID: meetingID, db: db)
         }
+    }
+
+    /// The meeting's rows as its transcript has them now, without storing anything; as stored
+    /// while it records or processes (`reconcileSpeakerRows`).
+    static func currentSpeakerRows(meetingID: Int64, db: OpaquePointer?) throws -> [MeetingSpeaker] {
+        let rows = try speakerRows(meetingID: meetingID, db: db)
+        guard !rows.isEmpty, let transcript = try settledTranscript(meetingID: meetingID, db: db) else { return rows }
+        return MeetingSpeaker.reconciled(rows, transcript: transcript)
+    }
+
+    /// Brings the meeting's rows in line with its transcript as it is now
+    /// (`MeetingSpeaker.reconciled`) and stores the result. Every mutation starts here, so none
+    /// acts on lines another writer (Edit Transcript, Send's Replace, a sync) replaced. Rows of a
+    /// meeting still recording or processing stay as they are: its transcript is not yet the one
+    /// they were recorded against. Person ids are written only to clear them, so merges stay
+    /// resolvable.
+    static func reconcileSpeakerRows(meetingID: Int64, db: OpaquePointer?) throws {
+        let rows = try speakerRows(meetingID: meetingID, db: db)
+        guard !rows.isEmpty, let transcript = try settledTranscript(meetingID: meetingID, db: db) else { return }
+        let current = Dictionary(uniqueKeysWithValues: MeetingSpeaker.reconciled(rows, transcript: transcript).map { ($0.speakerKey, $0) })
+        for row in rows where current[row.speakerKey] != row {
+            guard let now = current[row.speakerKey] else {
+                try voiceExecute("DELETE FROM \(meetingSpeakersTable) WHERE meeting_id = ? AND speaker_key = ?",
+                                 [.integer(meetingID), .text(row.speakerKey)], db: db)
+                continue
+            }
+            try voiceExecute("UPDATE \(meetingSpeakersTable) SET label = ?, line_refs = ? WHERE meeting_id = ? AND speaker_key = ?",
+                             [.text(now.label), .text(try encodedLineRefs(now.lineRefs)), .integer(meetingID), .text(row.speakerKey)], db: db)
+            if now.personID == nil, now.assignment == nil {
+                try voiceExecute("""
+                    UPDATE \(meetingSpeakersTable) SET person_id = NULL, assigned_by = NULL, score = NULL
+                    WHERE meeting_id = ? AND speaker_key = ?
+                    """, [.integer(meetingID), .text(row.speakerKey)], db: db)
+            }
+        }
+    }
+
+    /// The transcript of a meeting that is neither deleted nor recording or processing.
+    private static func settledTranscript(meetingID: Int64, db: OpaquePointer?) throws -> String? {
+        guard let meeting = try voiceRows(
+            "SELECT raw_transcript, meeting_status FROM meetings WHERE id = ? AND deleted_at IS NULL",
+            [.integer(meetingID)], db: db, map: { ($0.text(0) ?? "", $0.text(1) ?? "") }
+        ).first, meeting.1 != MeetingStatus.recording.rawValue, meeting.1 != MeetingStatus.processing.rawValue
+        else { return nil }
+        return meeting.0
     }
 
     /// The transcript of a meeting that is neither deleted nor still recording or processing.

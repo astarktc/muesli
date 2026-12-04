@@ -198,7 +198,7 @@ public enum MeetingSpeakerRewrite {
     }
 
     /// Every line with a `[<timestamp>] <label>:` prefix, whatever its label.
-    private static func prefixedLines(in transcript: String) -> [(ref: LineRef, label: String)] {
+    static func prefixedLines(in transcript: String) -> [(ref: LineRef, label: String)] {
         var refs = Occurrences()
         return transcript.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
             guard let prefix = prefix(of: line) else { return nil }
