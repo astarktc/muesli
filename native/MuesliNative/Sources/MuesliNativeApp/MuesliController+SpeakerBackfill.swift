@@ -11,9 +11,10 @@ extension MuesliController {
         try await onSpeakerStore { try $0.speakerBackfillQueue() }
     }
 
-    /// Records one past meeting's voices and proposals. A missing or unreadable recording still
-    /// records the meeting's labels (without voices), so it is not taken again and a one-on-one
-    /// can still be proposed. Cancellation records nothing.
+    /// Records one past meeting's voices and proposals. A missing recording still records the
+    /// meeting's labels (without voices), so it is not taken again and a one-on-one can still be
+    /// proposed. A recording that fails to diarize records the labels too, but the store queues
+    /// the meeting again (`SpeakerBackfillScan.failed`). Cancellation records nothing.
     ///
     /// The voices are aligned to the transcript the meeting had when queued. When the store
     /// reports that the transcript or the recording changed meanwhile (Edit Transcript during
@@ -24,22 +25,30 @@ extension MuesliController {
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         var meeting = queued
-        var diarized: (path: String, result: RecordedAudioDiarizationResult?)?
+        var diarized: (path: String, result: BackfillDiarization)?
         for _ in 0..<Self.backfillAlignAttempts {
             if diarized?.path != meeting.recordingPath {
                 diarized = (meeting.recordingPath, try await diarizeForBackfill(meeting, progress: progress))
             }
-            let observations = diarized?.result.map {
-                MeetingSpeakerCapture.backfillObservations(
-                    transcript: meeting.transcript, timelineStart: meeting.timelineStart,
-                    segments: $0.segments, centroids: $0.speakerCentroids
-                )
-            } ?? []
+            let scan: SpeakerBackfillScan
+            switch diarized?.result ?? .missing {
+            case .voices(let result):
+                scan = .voices(MeetingSpeakerCapture.backfillObservations(
+                    transcript: meeting.alignmentTranscript, timelineStart: meeting.timelineStart,
+                    segments: result.segments, centroids: result.speakerCentroids
+                ))
+            case .missing: scan = .voices([])
+            case .failed: scan = .failed
+            }
             try Task.checkCancellation()
             let scanned = meeting
-            switch try await onSpeakerStore({ try $0.recordBackfillSpeakers(scanned, observations: observations) }) {
+            switch try await onSpeakerStore({ try $0.recordBackfillSpeakers(scanned, scan: scan) }) {
             case .recorded:
-                fputs("[speakers] backfill: meeting \(meeting.meetingID) recorded \(observations.count) voices\n", stderr)
+                if case .voices(let voices) = scan {
+                    fputs("[speakers] backfill: meeting \(meeting.meetingID) recorded \(voices.count) voices\n", stderr)
+                } else {
+                    fputs("[speakers] backfill: meeting \(meeting.meetingID) recorded labels only; queued again\n", stderr)
+                }
                 speakerNamesDidChange(meetingID: meeting.meetingID, transcriptChanged: false)
                 return
             case .notQueued:
@@ -56,24 +65,31 @@ extension MuesliController {
 
     static let backfillAlignAttempts = 3
 
-    /// The saved recording's diarization, or nil when the file is missing or unreadable.
+    private enum BackfillDiarization {
+        case voices(RecordedAudioDiarizationResult)
+        /// The recording file is gone.
+        case missing
+        /// The recording could not be diarized (unreadable, or the diarizer failed).
+        case failed
+    }
+
     private func diarizeForBackfill(
         _ meeting: SpeakerBackfillMeeting, progress: @escaping @Sendable (Double) async -> Void
-    ) async throws -> RecordedAudioDiarizationResult? {
-        guard FileManager.default.fileExists(atPath: meeting.recordingPath) else { return nil }
+    ) async throws -> BackfillDiarization {
+        guard FileManager.default.fileExists(atPath: meeting.recordingPath) else { return .missing }
         let coordinator = transcriptionCoordinator
         await coordinator.preloadDiarizer(trigger: .unspecified)
         try Task.checkCancellation()
         do {
-            return try await coordinator.diarizeRecordedAudioWithCentroids(
+            return .voices(try await coordinator.diarizeRecordedAudioWithCentroids(
                 at: URL(fileURLWithPath: meeting.recordingPath), progress: progress
-            )
+            ))
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            fputs("[speakers] backfill: meeting \(meeting.meetingID) could not be diarized; labels recorded without voices\n", stderr)
-            return nil
+            fputs("[speakers] backfill: meeting \(meeting.meetingID) could not be diarized\n", stderr)
+            return .failed
         }
     }
 

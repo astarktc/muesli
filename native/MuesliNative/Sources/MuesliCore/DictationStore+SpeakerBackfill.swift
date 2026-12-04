@@ -12,6 +12,21 @@ public struct SpeakerBackfillMeeting: Equatable, Sendable {
     /// Where the transcript's `[HH:mm:ss]` times count from: the meeting's start for a live
     /// meeting, local midnight for an imported recording (as the import formatted it).
     public let timelineStart: Date
+    /// The transcript to align the voices to: `transcript`, or for a retry after a failed scan,
+    /// `transcript` with the lines of the speakers it recorded under their own labels again
+    /// (one of them may have been named since).
+    public let alignmentTranscript: String
+}
+
+/// What scanning a past meeting's saved recording gave.
+public enum SpeakerBackfillScan: Equatable, Sendable {
+    /// The recording was diarized (or is gone): the voices aligned to the transcript's labels,
+    /// keyed by label; none usable is a finished scan too.
+    case voices([MeetingSpeakerObservation])
+    /// Diarizing the recording failed. The labels are recorded (so a one-on-one can still be
+    /// proposed) and the meeting is queued again, up to
+    /// `SpeakerBackfillPolicy.maximumScanFailures` failures.
+    case failed
 }
 
 /// What `recordBackfillSpeakers` did with a scanned meeting.
@@ -76,6 +91,8 @@ public struct SpeakerSelfPerson: Equatable, Sendable {
 /// touches a summary; only an accepted proposal changes a transcript.
 extension DictationStore {
     static let speakerSelfTable = "muesli_speaker_self"
+    /// Meetings whose backfill scan failed, and how often since their last good scan.
+    static let scanFailuresTable = "muesli_speaker_backfill_failures"
 
     // MARK: - You
 
@@ -119,11 +136,13 @@ extension DictationStore {
     // MARK: - Queue
 
     /// Past meetings to backfill, oldest first: not deleted, not recording or processing, with
-    /// a saved recording path, at least one generic speaker label ("Speaker N", "Local speaker
-    /// N"), no name label yet, and no speaker rows as its transcript has them now (live voices,
-    /// or done by an earlier run; rows that all went stale under another writer do not count,
-    /// as for every reader: `currentSpeakerRows`). Whether the recording file still exists is
-    /// the caller's to check. With `meetingID`, that meeting as it is now, if it is queued.
+    /// a saved recording path, and either never scanned (at least one generic speaker label
+    /// "Speaker N" or "Local speaker N", no name label yet, and no speaker rows as its
+    /// transcript has them now: live voices or an earlier run's; rows that all went stale under
+    /// another writer do not count, as for every reader, `currentSpeakerRows`) or scanned by a
+    /// run whose diarization failed fewer than `SpeakerBackfillPolicy.maximumScanFailures`
+    /// times. Whether the recording file still exists is the caller's to check. With
+    /// `meetingID`, that meeting as it is now, if it is queued.
     public func speakerBackfillQueue(meetingID: Int64? = nil) throws -> [SpeakerBackfillMeeting] {
         try withChatDatabase { db in
             let rows = try Self.voiceRows("""
@@ -136,36 +155,65 @@ extension DictationStore {
                 (row.int(0), row.text(1) ?? "", row.text(2) ?? "", row.text(3) ?? "", row.text(4) ?? "", row.text(5) ?? "")
             }
             return try rows.compactMap { id, title, start, path, transcript, source in
-                guard try Self.isBackfillable(meetingID: id, transcript: transcript, db: db),
+                guard let alignment = try Self.backfillAlignment(meetingID: id, transcript: transcript, db: db),
                       let startTime = Self.backfillDate(start) else { return nil }
                 return SpeakerBackfillMeeting(
                     meetingID: id, title: title, startTime: startTime, recordingPath: path, transcript: transcript,
-                    timelineStart: Self.timelineStart(startTime: startTime, source: source)
+                    timelineStart: Self.timelineStart(startTime: startTime, source: source), alignmentTranscript: alignment
                 )
             }
         }
     }
 
-    /// The queue's test for one meeting's transcript: a generic label, no name label, and no
-    /// speaker rows as the transcript has them now.
-    private static func isBackfillable(meetingID: Int64, transcript: String, db: OpaquePointer?) throws -> Bool {
-        let labels = MeetingSpeakerRewrite.speakerLines(in: transcript).map(\.label)
-        guard labels.contains(where: MeetingSpeakerLabels.isDiarizedLabel),
-              !labels.contains(where: MeetingSpeakerLabels.isNameLabel) else { return false }
-        return try currentSpeakerRows(meetingID: meetingID, db: db).isEmpty
+    /// The queue's test for one meeting: the transcript to align its voices to when the backfill
+    /// may take it (see `speakerBackfillQueue`), else nil.
+    private static func backfillAlignment(meetingID: Int64, transcript: String, db: OpaquePointer?) throws -> String? {
+        let rows = try currentSpeakerRows(meetingID: meetingID, db: db)
+        if rows.isEmpty {
+            let labels = MeetingSpeakerRewrite.speakerLines(in: transcript).map(\.label)
+            guard labels.contains(where: MeetingSpeakerLabels.isDiarizedLabel),
+                  !labels.contains(where: MeetingSpeakerLabels.isNameLabel) else { return nil }
+            return transcript
+        }
+        guard rows.allSatisfy({ $0.channel == mixChannel }),
+              (1..<SpeakerBackfillPolicy.maximumScanFailures).contains(try scanFailures(meetingID: meetingID, db: db))
+        else { return nil }
+        var alignment = transcript
+        for row in rows where row.label != row.speakerKey {
+            alignment = MeetingSpeakerRewrite.rewrite(alignment, lines: Set(row.lineRefs), label: row.label, to: row.speakerKey).transcript
+        }
+        return alignment
+    }
+
+    /// How many times scanning the meeting's recording failed since its last good scan.
+    private static func scanFailures(meetingID: Int64, db: OpaquePointer?) throws -> Int {
+        guard try tableExists(scanFailuresTable, db: db) else { return 0 }
+        return try voiceRows("SELECT failures FROM \(scanFailuresTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db) {
+            Int($0.int(0))
+        }.first ?? 0
+    }
+
+    static func clearScanFailures(meetingID: Int64, db: OpaquePointer?) throws {
+        guard try tableExists(scanFailuresTable, db: db) else { return }
+        try voiceExecute("DELETE FROM \(scanFailuresTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
     }
 
     // MARK: - Recording a meeting's voices
 
     /// Writes a row on channel `mix` for each voice label of the meeting's transcript ("You"
     /// only with a voice), keyed and labelled as the transcript has it, with the voice aligned
-    /// to it (`observations`, keyed by label, aligned to `meeting.transcript` from
-    /// `meeting.recordingPath`), then proposes people for them. Renumbers nothing and changes no
-    /// transcript. A meeting that gained rows or a name since it was queued is left alone.
+    /// to it (`scan`, keyed by the labels of `meeting.alignmentTranscript`, heard in
+    /// `meeting.recordingPath`), then proposes people for them. Renumbers nothing and changes
+    /// no transcript. A retry after a failed scan gives its rows the voices they lack (a speaker
+    /// named or accepted since enrols it, as a confirmation does) and adds the "You" row.
+    /// Writes nothing for a meeting no longer queued, or one whose transcript or recording
+    /// changed since it was queued.
     @discardableResult
     public func recordBackfillSpeakers(
-        _ meeting: SpeakerBackfillMeeting, observations: [MeetingSpeakerObservation], now: Date = Date()
+        _ meeting: SpeakerBackfillMeeting, scan: SpeakerBackfillScan, now: Date = Date()
     ) throws -> SpeakerBackfillWrite {
+        var observations: [MeetingSpeakerObservation] = []
+        if case .voices(let voices) = scan { observations = voices }
         let meetingID = meeting.meetingID
         return try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
@@ -173,15 +221,18 @@ extension DictationStore {
                 // As every mutation does: rows that went stale are dropped first.
                 try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 guard let transcript = try? Self.editableTranscript(meetingID: meetingID, db: db),
-                      try Self.isBackfillable(meetingID: meetingID, transcript: transcript, db: db)
+                      let alignment = try Self.backfillAlignment(meetingID: meetingID, transcript: transcript, db: db)
                 else { return .notQueued }
                 // The voices are keyed by the labels of the transcript they were aligned to, heard
                 // in the recording that was diarized: against any other, a label could take
                 // another speaker's voice.
                 let recordingPath = try Self.voiceRows("SELECT saved_recording_path FROM meetings WHERE id = ?",
                                                        [.integer(meetingID)], db: db) { $0.text(0) }.first ?? nil
-                guard transcript == meeting.transcript, recordingPath == meeting.recordingPath else { return .changed }
-                let lines = MeetingSpeakerRewrite.speakerLines(in: transcript)
+                guard transcript == meeting.transcript, alignment == meeting.alignmentTranscript,
+                      recordingPath == meeting.recordingPath else { return .changed }
+                let lines = MeetingSpeakerRewrite.speakerLines(in: alignment)
+                let rows = Dictionary(try Self.speakerRows(meetingID: meetingID, db: db).map { ($0.speakerKey, $0) },
+                                      uniquingKeysWith: { first, _ in first })
                 let voices = Dictionary(observations.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
                 var labels: [String] = []
                 for line in lines where MeetingSpeakerAligner.isVoiceLabel(line.label) && !labels.contains(line.label) {
@@ -189,17 +240,45 @@ extension DictationStore {
                 }
                 for label in labels {
                     let observation = voices[label] ?? MeetingSpeakerObservation(key: label, centroid: nil, speechSeconds: 0)
-                    let isYou = !MeetingSpeakerLabels.isDiarizedLabel(label)
-                    if isYou, observation.centroid == nil || observation.speechSeconds < VoiceprintExemplars.minimumSpeechSeconds {
+                    let isVoiced = observation.centroid != nil && observation.speechSeconds >= VoiceprintExemplars.minimumSpeechSeconds
+                    if let row = rows[label] {
+                        guard !row.hasVoice, isVoiced else { continue }
+                        try Self.attachObservedVoice(observation, meetingID: meetingID, now: now, db: db)
+                        if let personID = row.personID, row.assignment == .manual || row.assignment == .confirmed {
+                            try Self.storeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, personID: personID,
+                                                   isManual: row.assignment == .manual, now: now, db: db)
+                        }
                         continue
                     }
+                    if !MeetingSpeakerLabels.isDiarizedLabel(label), !isVoiced { continue }
                     try Self.insertObservedSpeaker(observation, meetingID: meetingID, channel: Self.mixChannel,
                                                    lineRefs: lines.filter { $0.label == label }.map(\.ref), now: now, db: db)
                 }
                 try Self.proposeBackfill(meetingID: meetingID, now: now, db: db)
+                switch scan {
+                case .voices:
+                    try Self.clearScanFailures(meetingID: meetingID, db: db)
+                case .failed:
+                    try Self.voiceExecute("""
+                        INSERT INTO \(Self.scanFailuresTable) (meeting_id, failures, updated_at) VALUES (?, 1, ?)
+                        ON CONFLICT(meeting_id) DO UPDATE SET failures = failures + 1, updated_at = excluded.updated_at
+                        """, [.integer(meetingID), .real(now.timeIntervalSince1970)], db: db)
+                }
                 return .recorded
             }
         }
+    }
+
+    /// Gives an existing row the voice a retried scan heard.
+    private static func attachObservedVoice(
+        _ observation: MeetingSpeakerObservation, meetingID: Int64, now: Date, db: OpaquePointer?
+    ) throws {
+        guard let centroid = observation.centroid.flatMap(SpeakerVoiceVector.normalized) else { return }
+        try voiceExecute("""
+            UPDATE \(meetingSpeakersTable) SET embedding = ?, speech_seconds = ?, embedder = ?, updated_at = ?
+            WHERE meeting_id = ? AND speaker_key = ?
+            """, [.blob(SpeakerVoiceVector.encode(centroid)), .real(observation.speechSeconds), .text(speakerEmbedder),
+                  .real(now.timeIntervalSince1970), .integer(meetingID), .text(observation.key)], db: db)
     }
 
     /// Proposes again for every backfilled meeting against the voices enrolled now (after

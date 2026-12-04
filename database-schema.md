@@ -592,7 +592,14 @@ with the voice of the saved recording's cluster aligned to that label's lines
 (written only while the transcript and recording path are still the ones it
 was aligned to, compared in the writing transaction), and proposes people (`backfill` or `suggested`); only an accepted proposal
 changes the transcript. A meeting with rows is not backfilled again, judged by
-its rows as reconciled with its transcript, so one whose rows all went stale is. Other
+its rows as reconciled with its transcript, so one whose rows all went stale is.
+When its recording fails to diarize, the backfill still writes the label rows
+(without voices, so a one-on-one can be proposed) and counts the failure in
+`muesli_speaker_backfill_failures` (`meeting_id` primary key, `failures`,
+`updated_at`; created the same way, swept with deleted meetings, cleared by a
+good scan or a re-transcription). Such a meeting is queued again until its
+third failure; the retry gives its rows the voices they lack, aligned under
+their keys, and a row named or accepted since enrols its voice then. Other
 writers of `raw_transcript` (Edit Transcript, Send's Replace, sync) do not
 touch these rows; reads and every mutation check them against the transcript
 as it is (`MeetingSpeaker.reconciled`): a row keeps the lines that still carry

@@ -181,7 +181,7 @@ struct SpeakerBackfillStoreTests {
     /// Scans a queued meeting as the backfill does: its voices aligned to the meeting as queued.
     private func record(_ store: DictationStore, _ meetingID: Int64, observations: [MeetingSpeakerObservation]) throws {
         let queued = try #require(try store.speakerBackfillQueue().first { $0.meetingID == meetingID })
-        #expect(try store.recordBackfillSpeakers(queued, observations: observations) == .recorded)
+        #expect(try store.recordBackfillSpeakers(queued, scan: .voices(observations)) == .recorded)
     }
 
     private func proposal(_ store: DictationStore, _ meetingID: Int64, _ key: String) throws -> SpeakerBackfillProposal? {
@@ -243,24 +243,59 @@ struct SpeakerBackfillStoreTests {
         // Edit Transcript swaps who said what while the recording is diarized.
         let edited = "[10:00:00] Speaker 2: One.\n[10:00:05] Speaker 1: Two."
         try store.updateMeetingTranscript(id: meetingID, rawTranscript: edited)
-        #expect(try store.recordBackfillSpeakers(scanned, observations: voices) == .changed)
+        #expect(try store.recordBackfillSpeakers(scanned, scan: .voices(voices)) == .changed)
         #expect(try store.meetingSpeakers(meetingID: meetingID).isEmpty)
 
         let requeued = try #require(try store.speakerBackfillQueue().first)
         #expect(requeued.transcript == edited)
         try store.updateMeetingSavedRecordingPath(id: meetingID, path: "/tmp/another-recording.wav")
-        #expect(try store.recordBackfillSpeakers(requeued, observations: voices) == .changed, "another recording, other voices")
+        #expect(try store.recordBackfillSpeakers(requeued, scan: .voices(voices)) == .changed, "another recording, other voices")
 
         let current = try #require(try store.speakerBackfillQueue().first)
         // Aligned again to the edited lines: Speaker 2 now speaks first, in voice 0.
-        #expect(try store.recordBackfillSpeakers(current, observations: [
+        #expect(try store.recordBackfillSpeakers(current, scan: .voices([
             MeetingSpeakerObservation(key: "Speaker 2", centroid: Voice.voice(0), speechSeconds: 30),
             MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(1), speechSeconds: 30),
-        ]) == .recorded)
+        ])) == .recorded)
         let rows = try store.meetingSpeakers(meetingID: meetingID)
         #expect(rows.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
         #expect(rows.map(\.lineTimes) == [["10:00:05"], ["10:00:00"]])
-        #expect(try store.recordBackfillSpeakers(current, observations: voices) == .notQueued)
+        #expect(try store.recordBackfillSpeakers(current, scan: .voices(voices)) == .notQueued)
+    }
+
+    @Test("a failed scan offers what the labels allow and stays queued, and its retry enrols an accepted speaker's voice")
+    func failedScanIsRetried() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store, transcript: Self.oneOnOne, invite: [Self.me, Self.ada])
+        let me = try person(store, meetingID, Self.me.0)
+        let ada = try person(store, meetingID, Self.ada.0)
+        try store.setSelfPerson(me)
+        let first = try #require(try store.speakerBackfillQueue().first)
+        #expect(try store.recordBackfillSpeakers(first, scan: .failed) == .recorded)
+        #expect(try proposal(store, meetingID, "Speaker 1")?.personID == ada, "the one-on-one needs no voice")
+        #expect(try store.speakerBackfillQueue().map(\.meetingID) == [meetingID], "a failed scan is taken again")
+
+        try store.acceptMeetingSpeakerProposal(meetingID: meetingID, speakerKey: "Speaker 1")
+        #expect(try store.voiceprintCount(personID: ada) == 0)
+        let retry = try #require(try store.speakerBackfillQueue().first)
+        #expect(retry.alignmentTranscript == Self.oneOnOne, "aligned under the speakers' own labels, names aside")
+        #expect(try store.recordBackfillSpeakers(retry, scan: .voices([
+            MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20),
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
+        ])) == .recorded)
+        #expect(try store.voiceprintCount(personID: ada) == 1, "the accepted speaker's voice is enrolled once heard")
+        #expect(try proposal(store, meetingID, "You")?.personID == me)
+        #expect(try store.speakerBackfillQueue().isEmpty)
+
+        // A recording that never diarizes is given up after three tries, its labels kept.
+        let broken = try makeMeeting(store, transcript: Self.oneOnOne)
+        for _ in 0..<3 {
+            let queued = try #require(try store.speakerBackfillQueue().first)
+            #expect(queued.meetingID == broken)
+            #expect(try store.recordBackfillSpeakers(queued, scan: .failed) == .recorded)
+        }
+        #expect(try store.speakerBackfillQueue().isEmpty)
+        #expect(try store.meetingSpeakers(meetingID: broken).map(\.speakerKey) == ["Speaker 1"])
     }
 
     @Test("a one-on-one proposes its other invitee, checked, and your own voice; nothing changes until accepted")

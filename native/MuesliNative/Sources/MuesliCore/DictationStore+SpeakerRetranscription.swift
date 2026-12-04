@@ -26,6 +26,7 @@ extension DictationStore {
                     previousVoices[personID, default: []].append(contentsOf: [voice].compactMap { $0 })
                 }
                 try Self.voiceExecute("DELETE FROM \(Self.meetingSpeakersTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
+                try Self.clearScanFailures(meetingID: meetingID, db: db)
 
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
                 var recorded: [(MeetingSpeakerObservation, [MeetingSpeakerRewrite.LineRef])] = []

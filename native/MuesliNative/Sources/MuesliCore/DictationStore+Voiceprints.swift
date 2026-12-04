@@ -415,6 +415,12 @@ extension DictationStore {
                     """, db: db)
                 removed.speakers = Int(sqlite3_changes(db))
             }
+            if try Self.tableExists(Self.scanFailuresTable, db: db) {
+                try Self.voiceExecute("""
+                    DELETE FROM \(Self.scanFailuresTable)
+                    WHERE meeting_id NOT IN (SELECT id FROM meetings WHERE deleted_at IS NULL)
+                    """, db: db)
+            }
             if try Self.tableExists(Self.voiceprintsTable, db: db) {
                 try Self.voiceExecute(
                     "DELETE FROM \(Self.voiceprintsTable) WHERE person_id NOT IN (SELECT id FROM meeting_people)", db: db
@@ -781,6 +787,13 @@ extension DictationStore {
                 line_refs TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (meeting_id, speaker_key)
+            )
+            """, db: db)
+        try voiceExecute("""
+            CREATE TABLE IF NOT EXISTS \(scanFailuresTable) (
+                meeting_id INTEGER PRIMARY KEY,
+                failures INTEGER NOT NULL,
+                updated_at REAL NOT NULL
             )
             """, db: db)
         try voiceExecute("""
