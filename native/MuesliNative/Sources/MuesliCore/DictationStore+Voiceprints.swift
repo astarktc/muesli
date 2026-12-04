@@ -129,6 +129,8 @@ public enum MeetingSpeakerNamingError: Error, LocalizedError, Equatable {
     case personNotFound
     case ambiguousSpeaker
     case transcriptChanged
+    /// The speaker's proposed or matched person is no longer the one Alex was shown.
+    case proposalChanged
 
     public var errorDescription: String? {
         switch self {
@@ -138,6 +140,7 @@ public enum MeetingSpeakerNamingError: Error, LocalizedError, Equatable {
         case .personNotFound: return "That person no longer exists."
         case .ambiguousSpeaker: return "Several speakers share this name. Use the Speakers list, or right-click one of their lines."
         case .transcriptChanged: return "The transcript changed since this speaker's lines were recorded. Nothing was renamed."
+        case .proposalChanged: return "This speaker's person changed since it was shown. Nothing was changed; look again."
         }
     }
 }
@@ -257,13 +260,18 @@ extension DictationStore {
 
     /// Gives the speaker its diarization label back. An automatic or suggested match becomes
     /// `rejected`, so it is not offered again; a manual or confirmed name is simply removed.
-    public func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String, now: Date = Date()) throws {
+    /// With `expectedPersonID` (the person Alex was shown), throws `proposalChanged` when the
+    /// speaker's person is now someone else, so that person is never rejected unseen.
+    public func unnameMeetingSpeaker(
+        meetingID: Int64, speakerKey: String, expecting expectedPersonID: String? = nil, now: Date = Date()
+    ) throws {
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
                 guard try Self.speakerTableExists(db: db),
                       let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey })
                 else { throw MeetingSpeakerNamingError.speakerNotFound }
+                if let expectedPersonID, row.personID != expectedPersonID { throw MeetingSpeakerNamingError.proposalChanged }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
                 try relabel(ResolvedSpeaker(row), to: row.speakerKey, meetingID: meetingID, transcript: transcript, db: db)
                 let wasMatch = row.assignment == .auto || row.assignment == .suggested || row.assignment == .backfill
@@ -329,13 +337,18 @@ extension DictationStore {
     /// exemplar of the person, and anyone but you joins the meeting's people unless they
     /// attend, as naming by hand does (`addMeetingSpeakerPerson`). Every confirmation goes
     /// through here: the bubble and the Speakers list, a suggestion's accept, the backfill's
-    /// accept and a re-transcription's re-applied name.
-    public func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String, now: Date = Date()) throws {
+    /// accept and a re-transcription's re-applied name. With `expectedPersonID` (the person
+    /// Alex was shown), throws `proposalChanged` when the match is now someone else.
+    public func confirmMeetingSpeaker(
+        meetingID: Int64, speakerKey: String, nameLabel: String, expecting expectedPersonID: String? = nil,
+        now: Date = Date()
+    ) throws {
         // Checked first, so a confirmation that would fail adds nobody to the meeting.
         let attendee = try withChatDatabase { db -> String? in
             guard let row = try Self.currentSpeakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
                   [.auto, .suggested, .backfill].contains(row.assignment), let personID = row.personID
             else { throw MeetingSpeakerNamingError.speakerNotFound }
+            if let expectedPersonID, personID != expectedPersonID { throw MeetingSpeakerNamingError.proposalChanged }
             guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
             _ = try Self.editableTranscript(meetingID: meetingID, db: db)
             return personID == (try Self.selfPersonID(db: db)) ? nil : personID
@@ -350,6 +363,7 @@ extension DictationStore {
                       let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
                       [.auto, .suggested, .backfill].contains(row.assignment), let personID = row.personID
                 else { throw MeetingSpeakerNamingError.speakerNotFound }
+                if let expectedPersonID, personID != expectedPersonID { throw MeetingSpeakerNamingError.proposalChanged }
                 guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
                 if row.label != nameLabel {
