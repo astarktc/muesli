@@ -44,8 +44,12 @@ public enum SpeakerBackfillWrite: Equatable, Sendable {
 /// One speaker of a past meeting the backfill proposes a person for, or applied.
 public struct SpeakerBackfillProposal: Identifiable, Equatable, Sendable {
     public enum Kind: Sendable {
-        /// Phase 1: the one invitee besides you of a one-on-one; no voice match.
+        /// Phase 1: the one invitee besides you of a one-on-one, for its dominant remote
+        /// speaker; no voice match.
         case oneOnOne
+        /// Phase 1: the same invitee for a one-on-one's other, smaller remote speaker, possibly
+        /// the same person split off by diarization; proposed unchecked.
+        case oneOnOnePossiblySame
         /// Phase 2: a remote speaker whose voice matches an enrolled person.
         case voiceMatch
         /// Your own microphone lines ("You"): their voice becomes yours.
@@ -348,15 +352,19 @@ extension DictationStore {
                 """, [.text(Self.mixChannel)], db: db) {
                 ($0.int(0), $0.text(1) ?? "", $0.text(2) ?? "", $0.text(3))
             }
+            let me = try Self.selfPersonID(db: db)
             return try meetings.flatMap { meetingID, title, start, recording in
-                try Self.currentSpeakerRows(meetingID: meetingID, db: db).compactMap { row -> SpeakerBackfillProposal? in
+                let rows = try Self.currentSpeakerRows(meetingID: meetingID, db: db)
+                let oneOnOne = try Self.oneOnOne(meetingID: meetingID, rows: rows, me: me, db: db)
+                return rows.compactMap { row -> SpeakerBackfillProposal? in
                     guard row.channel == Self.mixChannel, let personID = row.personID,
                           let assignment = row.assignment, [.backfill, .suggested, .confirmed].contains(assignment)
                     else { return nil }
                     return SpeakerBackfillProposal(
                         meetingID: meetingID, meetingTitle: title, meetingStart: Self.backfillDate(start),
                         speakerKey: row.speakerKey, label: row.label, personID: personID, personName: row.personName,
-                        score: row.score, kind: Self.backfillKind(key: row.speakerKey, score: row.score),
+                        score: row.score,
+                        kind: Self.backfillKind(key: row.speakerKey, score: row.score, oneOnOne: oneOnOne),
                         isChecked: assignment == .backfill, isApplied: assignment == .confirmed,
                         speechSeconds: row.speechSeconds, hasVoice: row.hasVoice, recordingPath: recording,
                         sample: row.sample
@@ -489,12 +497,7 @@ extension DictationStore {
     private static func proposeBackfill(meetingID: Int64, now: Date, db: OpaquePointer?) throws {
         let rows = try speakerRows(meetingID: meetingID, db: db).filter { $0.channel == mixChannel }
         let me = try selfPersonID(db: db)
-        let transcript = try voiceRows("SELECT raw_transcript FROM meetings WHERE id = ?", [.integer(meetingID)], db: db) {
-            $0.text(0) ?? ""
-        }.first ?? ""
-        let labels = MeetingSpeakerRewrite.speakerLines(in: transcript).map(\.label)
-        let attendees = try calendarAttendees(meetingID: meetingID, db: db)
-        let oneOnOne = me.flatMap { SpeakerBackfillPolicy.oneOnOnePerson(attendees: Array(attendees), selfPersonID: $0, labels: labels) }
+        let oneOnOne = try oneOnOne(meetingID: meetingID, rows: rows, me: me, db: db)
         let remote = try voiceCandidates(meetingID: meetingID, ownVoice: false, db: db)
         let own = try voiceCandidates(meetingID: meetingID, ownVoice: true, db: db)
 
@@ -505,8 +508,10 @@ extension DictationStore {
             let voice = try speakerEmbedding(meetingID: meetingID, speakerKey: row.speakerKey, db: db)
             var proposal: (personID: String, score: Float?, checked: Bool)?
             if MeetingSpeakerLabels.systemSpeakerNumber(row.speakerKey) != nil {
-                if let oneOnOne {
-                    proposal = (oneOnOne, nil, true)
+                if let oneOnOne, oneOnOne.dominantLabel == row.speakerKey {
+                    proposal = (oneOnOne.personID, nil, true)
+                } else if let oneOnOne, oneOnOne.otherLabels.contains(row.speakerKey) {
+                    proposal = (oneOnOne.personID, nil, false)
                 } else if let voice, let match = SpeakerBackfillPolicy.voiceProposal(centroid: voice, people: remote.people, field: remote.field) {
                     proposal = (match.personID, match.score, match.isChecked)
                 }
@@ -529,8 +534,25 @@ extension DictationStore {
         (MeetingSource(rawValue: source) ?? .meeting) == .meeting ? startTime : Calendar.current.startOfDay(for: startTime)
     }
 
-    private static func backfillKind(key: String, score: Double?) -> SpeakerBackfillProposal.Kind {
-        if MeetingSpeakerLabels.systemSpeakerNumber(key) != nil { return score == nil ? .oneOnOne : .voiceMatch }
+    /// Phase 1 for a backfilled meeting (`SpeakerBackfillPolicy.oneOnOne`), counting each remote
+    /// speaker's lines by its row, so a speaker named since still counts under its own key.
+    private static func oneOnOne(
+        meetingID: Int64, rows: [MeetingSpeaker], me: String?, db: OpaquePointer?
+    ) throws -> SpeakerBackfillPolicy.OneOnOne? {
+        guard let me else { return nil }
+        let lineCounts = Dictionary(rows.filter { $0.channel == mixChannel }.map { ($0.speakerKey, $0.lineRefs.count) },
+                                    uniquingKeysWith: +)
+        return SpeakerBackfillPolicy.oneOnOne(attendees: Array(try calendarAttendees(meetingID: meetingID, db: db)),
+                                              selfPersonID: me, lineCounts: lineCounts)
+    }
+
+    private static func backfillKind(
+        key: String, score: Double?, oneOnOne: SpeakerBackfillPolicy.OneOnOne?
+    ) -> SpeakerBackfillProposal.Kind {
+        if MeetingSpeakerLabels.systemSpeakerNumber(key) != nil {
+            if score != nil { return .voiceMatch }
+            return oneOnOne?.otherLabels.contains(key) == true ? .oneOnOnePossiblySame : .oneOnOne
+        }
         return MeetingSpeakerLabels.isDiarizedLabel(key) ? .ownVoiceInRoom : .ownVoice
     }
 
