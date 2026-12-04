@@ -628,18 +628,23 @@ transaction, readers treat a missing table as empty, and it has no foreign key
 | --- | --- |
 | `meeting_id`, `speaker_key` | Primary key: the meeting and the speaker's label at diarization time (`Speaker 2`, `Local speaker 1`), which never changes. |
 | `label` | The label the transcript uses now: the key, or a name. |
-| `channel` | `system` (the call's audio) or `mic` (in-room speakers). |
+| `channel` | `system` (the call's audio), `mic` (in-room speakers) or `mix` (the saved mono recording of a past meeting, from the backfill). |
 | `embedding`, `speech_seconds`, `embedder` | The speaker's voice: an L2-normalized float32 little-endian centroid (NULL under 10 s of speech), its diarized speech and the embedding model. |
 | `person_id` | `meeting_people.id` as written; reads resolve it through active `meeting_people_merges`. |
-| `assigned_by` | `manual` (named by hand), `auto` (voice match, unconfirmed), `confirmed`, `suggested` (offered, transcript unchanged) or `rejected` (undone; `person_id` is not offered again). |
+| `assigned_by` | `manual` (named by hand), `auto` (voice match, unconfirmed), `confirmed`, `suggested` (offered, transcript unchanged), `backfill` (proposed by the backfill and checked for acceptance, transcript unchanged) or `rejected` (undone; `person_id` is not offered again). |
 | `score` | Cosine similarity of the voice match. |
 | `line_times` | JSON array of the timestamps of the speaker's lines, so two speakers given one name are unnamed separately. |
 | `updated_at` | Unix seconds. |
 
 A live meeting writes one row per system-audio speaker with lines when it
 stops; a resumed meeting numbers its new speakers on from the earlier ones. A
-re-transcription deletes the meeting's rows. Each person's voices are in
-`muesli_voiceprints`, created the same way:
+re-transcription deletes the meeting's rows. The backfill of past meetings
+writes one `mix` row per voice label the live transcript already has ("You",
+"Speaker N", "Local speaker N"), keyed and labelled as the transcript has it,
+with the voice of the saved recording's cluster aligned to that label's lines,
+and proposes people (`backfill` or `suggested`); only an accepted proposal
+changes the transcript. A meeting with rows is not backfilled again. Each
+person's voices are in `muesli_voiceprints`, created the same way:
 
 | Column | Meaning |
 | --- | --- |
@@ -659,6 +664,12 @@ table, and nothing here enters CloudKit, telemetry, exports or logs. A purge
 sweep at launch and after a meeting delete or "Clear all meetings" removes
 speaker rows of deleted or missing meetings and exemplars whose person no
 longer exists; "Forget voice" deletes a person's exemplars.
+
+`muesli_speaker_self` (one row, created the same way: `person_id`,
+`updated_at`) records which `meeting_people` person is "you" on this Mac. It is
+never a remote speaker's candidate, its voice turns matching in-room speakers
+into "You", and the backfill's one-on-one bootstrap counts invitees besides it.
+A person that no longer exists reads as no one.
 
 ### Cotypist typeahead history
 
