@@ -171,11 +171,17 @@ struct SpeakerBackfillStoreTests {
         let meetingID = try makeMeeting(store, transcript: Self.oneOnOne, invite: [Self.me, Self.ada])
         let me = try person(store, meetingID, Self.me.0)
         try store.setSelfPerson(me)
-        try store.recordBackfillSpeakers(meetingID: meetingID, observations: [
+        try record(store, meetingID, observations: [
             MeetingSpeakerObservation(key: "You", centroid: Voice.voice(3), speechSeconds: 20),
             MeetingSpeakerObservation(key: "Speaker 1", centroid: adaVoice, speechSeconds: 30),
         ])
         return (meetingID, me, try person(store, meetingID, Self.ada.0))
+    }
+
+    /// Scans a queued meeting as the backfill does: its voices aligned to the meeting as queued.
+    private func record(_ store: DictationStore, _ meetingID: Int64, observations: [MeetingSpeakerObservation]) throws {
+        let queued = try #require(try store.speakerBackfillQueue().first { $0.meetingID == meetingID })
+        #expect(try store.recordBackfillSpeakers(queued, observations: observations) == .recorded)
     }
 
     private func proposal(_ store: DictationStore, _ meetingID: Int64, _ key: String) throws -> SpeakerBackfillProposal? {
@@ -198,7 +204,7 @@ struct SpeakerBackfillStoreTests {
         ])
 
         #expect(try store.speakerBackfillQueue().map(\.meetingID) == [eligible, inRoom])
-        try store.recordBackfillSpeakers(meetingID: eligible, observations: [])
+        try record(store, eligible, observations: [])
         #expect(try store.speakerBackfillQueue().map(\.meetingID) == [inRoom], "a processed meeting is not taken again")
     }
 
@@ -206,7 +212,7 @@ struct SpeakerBackfillStoreTests {
     func staleRowsAreQueuedAgain() throws {
         let store = try makeStore()
         let meetingID = try makeMeeting(store, transcript: Self.oneOnOne)
-        try store.recordBackfillSpeakers(meetingID: meetingID, observations: [
+        try record(store, meetingID, observations: [
             MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
         ])
         #expect(try store.speakerBackfillQueue().isEmpty)
@@ -215,7 +221,7 @@ struct SpeakerBackfillStoreTests {
         try store.updateMeetingTranscript(id: meetingID, rawTranscript: "[11:00:00] Speaker 1: New words.\n[11:00:04] Speaker 2: Another voice.")
         #expect(try store.meetingSpeakers(meetingID: meetingID).isEmpty)
         #expect(try store.speakerBackfillQueue().map(\.meetingID) == [meetingID])
-        try store.recordBackfillSpeakers(meetingID: meetingID, observations: [
+        try record(store, meetingID, observations: [
             MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
             MeetingSpeakerObservation(key: "Speaker 2", centroid: Voice.voice(1), speechSeconds: 30),
         ])
@@ -223,6 +229,38 @@ struct SpeakerBackfillStoreTests {
         #expect(rows.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
         #expect(rows.map(\.lineTimes) == [["11:00:00"], ["11:00:04"]])
         #expect(rows.allSatisfy { $0.hasVoice })
+    }
+
+    @Test("voices aligned to a transcript or recording that changed during the scan are not written; the meeting is aligned again")
+    func changedDuringScan() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.")
+        let voices = [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: Voice.voice(1), speechSeconds: 30),
+        ]
+        let scanned = try #require(try store.speakerBackfillQueue().first)
+        // Edit Transcript swaps who said what while the recording is diarized.
+        let edited = "[10:00:00] Speaker 2: One.\n[10:00:05] Speaker 1: Two."
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: edited)
+        #expect(try store.recordBackfillSpeakers(scanned, observations: voices) == .changed)
+        #expect(try store.meetingSpeakers(meetingID: meetingID).isEmpty)
+
+        let requeued = try #require(try store.speakerBackfillQueue().first)
+        #expect(requeued.transcript == edited)
+        try store.updateMeetingSavedRecordingPath(id: meetingID, path: "/tmp/another-recording.wav")
+        #expect(try store.recordBackfillSpeakers(requeued, observations: voices) == .changed, "another recording, other voices")
+
+        let current = try #require(try store.speakerBackfillQueue().first)
+        // Aligned again to the edited lines: Speaker 2 now speaks first, in voice 0.
+        #expect(try store.recordBackfillSpeakers(current, observations: [
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: Voice.voice(0), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(1), speechSeconds: 30),
+        ]) == .recorded)
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
+        #expect(rows.map(\.lineTimes) == [["10:00:05"], ["10:00:00"]])
+        #expect(try store.recordBackfillSpeakers(current, observations: voices) == .notQueued)
     }
 
     @Test("a one-on-one proposes its other invitee, checked, and your own voice; nothing changes until accepted")
@@ -268,10 +306,10 @@ struct SpeakerBackfillStoreTests {
         let invited = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.",
                                       invite: [Self.me, Self.ada, Self.grace])
         let uninvited = try makeMeeting(store, transcript: "[10:00:00] Speaker 1: One.\n[10:00:05] Speaker 2: Two.")
-        try store.recordBackfillSpeakers(meetingID: invited, observations: [
+        try record(store, invited, observations: [
             MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0, 0.9), speechSeconds: 30),
         ])
-        try store.recordBackfillSpeakers(meetingID: uninvited, observations: [
+        try record(store, uninvited, observations: [
             MeetingSpeakerObservation(key: "Speaker 1", centroid: Voice.voice(0, 0.7), speechSeconds: 30),
         ])
         #expect(try store.speakerBackfillReview().isEmpty, "no voices are enrolled yet")
@@ -296,7 +334,7 @@ struct SpeakerBackfillStoreTests {
         let (oneOnOne, me, _) = try backfilledOneOnOne(store)
         try store.acceptMeetingSpeakerProposal(meetingID: oneOnOne, speakerKey: "You")
         let room = try makeMeeting(store, transcript: "[10:00:00] Local speaker 1: Me.\n[10:00:04] Local speaker 2: Partner.")
-        try store.recordBackfillSpeakers(meetingID: room, observations: [
+        try record(store, room, observations: [
             MeetingSpeakerObservation(key: "Local speaker 1", centroid: Voice.voice(3, 0.9), speechSeconds: 30),
             MeetingSpeakerObservation(key: "Local speaker 2", centroid: Voice.voice(4), speechSeconds: 30),
         ])
