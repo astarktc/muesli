@@ -3,8 +3,9 @@ import MuesliCore
 import SwiftUI
 
 /// The backfill of past meetings (voiceprints patch, S4): runs in the background with progress,
-/// can be cancelled and picks up where it stopped (the store queues only meetings without
-/// speaker rows), then holds the review list. Nothing is named until accepted here.
+/// can be cancelled and picks up where it stopped (the store queues only meetings not yet
+/// scanned, or whose scan failed), yields to a live recording (`SpeakerBackfillRunner`), then
+/// holds the review list. Nothing is named until accepted here.
 @MainActor
 @Observable
 final class MeetingSpeakerBackfillCenter {
@@ -64,27 +65,20 @@ final class MeetingSpeakerBackfillCenter {
                 let queue = try await controller.speakerBackfillQueue()
                 self?.total = queue.count
                 self?.completed = 0
-                for meeting in queue {
-                    // Never compete with a live meeting for the diarizer.
-                    while controller.isMeetingRecording() {
-                        try await Task.sleep(for: .seconds(10))
+                let runner = SpeakerBackfillRunner(
+                    isCapturing: { controller.isMeetingRecording() },
+                    waitWhileCapturing: {
+                        while controller.isMeetingRecording() { try await Task.sleep(for: .seconds(10)) }
+                    },
+                    scan: { meeting, progress in try await controller.backfillSpeakers(of: meeting, progress: progress) },
+                    onProgress: { self?.currentFraction = $0 },
+                    onMeetingDone: {
+                        self?.completed += 1
+                        self?.remaining = max(0, queue.count - (self?.completed ?? 0))
+                        await self?.reload()
                     }
-                    self?.currentFraction = 0
-                    do {
-                        try await controller.backfillSpeakers(of: meeting) { fraction in
-                            await MainActor.run { self?.currentFraction = fraction }
-                        }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        // One meeting (deleted, or busy re-transcribing meanwhile) never stops
-                        // the run; it stays queued for the next one.
-                        fputs("[speakers] backfill: meeting \(meeting.meetingID) skipped\n", stderr)
-                    }
-                    self?.completed += 1
-                    self?.remaining = max(0, queue.count - (self?.completed ?? 0))
-                    await self?.reload()
-                }
+                )
+                try await runner.run(queue)
             } catch is CancellationError {
                 cancelled = true
             } catch {
@@ -162,6 +156,74 @@ final class MeetingSpeakerBackfillCenter {
             }
             await reload()
         }
+    }
+}
+
+/// The backfill's run over its queue, one meeting at a time, apart from the UI. It never
+/// shares the diarizer with a live meeting: it waits while one records, and when one starts
+/// mid-scan it stops that scan at the next window of the recording (the scan's progress
+/// report; nothing is written for it) and scans the meeting again from the start once the
+/// recording ends.
+@MainActor
+struct SpeakerBackfillRunner {
+    /// A meeting is recording (or stopping) now.
+    let isCapturing: @MainActor () -> Bool
+    /// Returns once no meeting is recording.
+    let waitWhileCapturing: @MainActor () async throws -> Void
+    /// Scans one meeting, reporting its progress after each window of the recording.
+    let scan: @MainActor (SpeakerBackfillMeeting, @escaping @Sendable (Double) async -> Void) async throws -> Void
+    let onProgress: @MainActor (Double) -> Void
+    let onMeetingDone: @MainActor () async -> Void
+
+    func run(_ queue: [SpeakerBackfillMeeting]) async throws {
+        for meeting in queue {
+            while try await scanUnlessCaptureStarts(meeting) == .yielded {}
+            await onMeetingDone()
+        }
+    }
+
+    private enum Attempt { case finished, yielded }
+
+    private final class Yield: @unchecked Sendable {
+        private let lock = NSLock()
+        private var yielded = false
+        var value: Bool { lock.withLock { yielded } }
+        func set() { lock.withLock { yielded = true } }
+    }
+
+    /// One scan of the meeting, once no meeting records; `yielded` when a recording started
+    /// during it.
+    private func scanUnlessCaptureStarts(_ meeting: SpeakerBackfillMeeting) async throws -> Attempt {
+        if isCapturing() { try await waitWhileCapturing() }
+        try Task.checkCancellation()
+        onProgress(0)
+        let yield = Yield()
+        let isCapturing = isCapturing
+        let onProgress = onProgress
+        let scan = scan
+        let attempt = Task { @MainActor in
+            try await scan(meeting) { fraction in
+                await onProgress(fraction)
+                if await isCapturing() {
+                    yield.set()
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do {
+            try await withTaskCancellationHandler { try await attempt.value } onCancel: { attempt.cancel() }
+        } catch is CancellationError {
+            if yield.value, !Task.isCancelled {
+                fputs("[speakers] backfill: meeting \(meeting.meetingID) paused for a recording\n", stderr)
+                return .yielded
+            }
+            throw CancellationError()
+        } catch {
+            // One meeting (deleted, or busy re-transcribing meanwhile) never stops the run; it
+            // stays queued for the next one.
+            fputs("[speakers] backfill: meeting \(meeting.meetingID) skipped\n", stderr)
+        }
+        return .finished
     }
 }
 
