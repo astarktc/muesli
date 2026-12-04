@@ -1247,6 +1247,8 @@ struct MeetingDetailView: View {
     @ViewBuilder
     private func contentToolbar(for meeting: MeetingRecord) -> some View {
         HStack {
+            MeetingSpeakersButton(meetingID: meeting.id, controller: controller,
+                                  isEnabled: meeting.status != .recording && meeting.status != .processing)
             Spacer()
 
             Button(action: {
