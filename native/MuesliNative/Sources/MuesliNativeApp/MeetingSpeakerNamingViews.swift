@@ -10,6 +10,8 @@ final class MeetingSpeakerNamingModel {
     var meetingID: Int64?
     private(set) var speakers: [MeetingSpeaker] = []
     var target: MeetingSpeakerNamingTarget?
+    /// "This is me" waiting for you to choose yourself in People first.
+    var meTarget: MeetingSpeakerNamingTarget?
     /// The person whose voice "Forget voice" is asking about.
     var forgetTarget: (personID: String, name: String, count: Int)?
     var errorMessage: String?
@@ -61,6 +63,32 @@ final class MeetingSpeakerNamingModel {
             return
         }
         perform { try await $0.confirmMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, nameLabel: speaker.label) }
+    }
+
+    /// "This is me": the speaker's lines read "You" and the voice becomes yours. Asks who you
+    /// are first when no one is.
+    func markAsMe(label: String, timestamp: String?) {
+        guard let meetingID else { return }
+        let target = MeetingSpeakerNamingTarget(meetingID: meetingID, label: label, timestamp: timestamp)
+        Task {
+            if await controller.selfPerson() == nil {
+                meTarget = target
+            } else {
+                perform { try await $0.nameMeetingSpeakerAsMe(meetingID: target.meetingID, label: target.label, at: target.timestamp) }
+            }
+        }
+    }
+
+    /// An in-room microphone speaker ("Local speaker N"): the only side "This is me" is offered on.
+    static func isInRoom(_ label: String) -> Bool {
+        MeetingSpeakerLabels.isDiarizedLabel(label) && MeetingSpeakerLabels.systemSpeakerNumber(label) == nil
+    }
+
+    func chooseMeThenMark(_ personID: String, target: MeetingSpeakerNamingTarget) {
+        perform { controller in
+            try await controller.setSelfPerson(personID)
+            try await controller.nameMeetingSpeakerAsMe(meetingID: target.meetingID, label: target.label, at: target.timestamp)
+        }
     }
 
     func unname(_ speaker: MeetingSpeaker) {
@@ -121,6 +149,9 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
                         Divider()
                     }
                     Button("Name \(label)…") { model.name(label: label, timestamp: message.timestamp) }
+                    if MeetingSpeakerNamingModel.isInRoom(label) {
+                        Button("This Is Me") { model.markAsMe(label: label, timestamp: message.timestamp) }
+                    }
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -154,6 +185,9 @@ struct MeetingSpeakerNamingHost: ViewModifier {
                 }
                 .sheet(item: Binding(get: { model.target }, set: { model.target = $0 })) { target in
                     MeetingSpeakerNamingSheet(target: target, model: model)
+                }
+                .sheet(item: Binding(get: { model.meTarget }, set: { model.meTarget = $0 })) { target in
+                    SpeakerSelfPicker(controller: model.controller) { model.chooseMeThenMark($0, target: target) }
                 }
                 .confirmationDialog(
                     "Forget \(model.forgetTarget?.name ?? "this person")'s voice?",
@@ -448,6 +482,9 @@ struct MeetingSpeakersButton: View {
                 .fixedSize()
             case .rejected, nil:
                 Button("Name…") { isPresented = false; model.name(label: speaker.label, timestamp: speaker.lineTimes.first) }
+                if MeetingSpeakerNamingModel.isInRoom(speaker.speakerKey) {
+                    Button("This Is Me") { model.markAsMe(label: speaker.label, timestamp: speaker.lineTimes.first) }
+                }
             }
         }
         .controlSize(.small)

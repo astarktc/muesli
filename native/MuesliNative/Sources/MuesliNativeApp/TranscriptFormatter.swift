@@ -101,6 +101,13 @@ enum TranscriptFormatter {
         speakerLabelMap(for: diarizationSegments, prefix: "Speaker")
     }
 
+    /// Raw diarizer ID → "Local speaker 1", … as `merge` labels the room microphone's speakers
+    /// (empty when the room had one significant voice and every mic line reads "You").
+    static func localSpeakerLabels(for micDiarizationSegments: [TimedSpeakerSegment]?) -> [String: String] {
+        guard let local = SpeakerAttribution.localDiarization(from: micDiarizationSegments) else { return [:] }
+        return speakerLabelMap(for: local, prefix: "Local speaker")
+    }
+
     /// Raw diarizer ID → overridden display name or "<prefix> 1", "<prefix> 2", … in first-appearance order.
     /// Keeps ordinal numbering deterministic even when earlier speakers are overridden.
     private static func speakerLabelMap(
