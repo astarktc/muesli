@@ -392,12 +392,20 @@ struct SpeakerBackfillStoreTests {
         try qm12Scan(store, rejected, [("You", nil, nil), ("Speaker 1", ada, "rejected")])
         let gone = try makeMeeting(store, transcript: Self.oneOnOne)
         try qm12Scan(store, gone, [("You", nil, nil), ("Speaker 1", nil, nil)])
+        let decidedLater = try makeMeeting(store, transcript: Self.oneOnOne)
+        try qm12Scan(store, decidedLater, [("You", nil, nil), ("Speaker 1", ada, "backfill")])
         try store.setSelfPerson(me)
         #expect(try store.speakerBackfillReview().filter { $0.meetingID == unreviewed }.allSatisfy { $0.sample == nil },
                 "no sample was stored, and none is guessed")
 
+        // Opening the review marks the meetings; Alex then decides one before the rescan reaches it.
+        let marked = try store.speakerBackfillQueue()
+        #expect(marked.map(\.meetingID) == [unreviewed, gone, decidedLater])
+        try store.acceptMeetingSpeakerProposal(meetingID: decidedLater, speakerKey: "Speaker 1")
+        #expect(try store.recordBackfillSpeakers(try #require(marked.last), scan: .voices([])) == .notQueued,
+                "a scan taken before the decision cannot write it")
         let queued = try store.speakerBackfillQueue()
-        #expect(queued.map(\.meetingID) == [unreviewed, gone])
+        #expect(queued.map(\.meetingID) == [unreviewed, gone], "a meeting decided after marking is not rescanned")
         // The recording is gone now: the rescan finds no voice, so still no sample.
         #expect(try store.recordBackfillSpeakers(try #require(queued.last), scan: .voices([])) == .recorded)
         let rescan = try #require(queued.first)
