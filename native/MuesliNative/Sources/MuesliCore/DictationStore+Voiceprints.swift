@@ -323,9 +323,24 @@ extension DictationStore {
     }
 
     /// Confirms an automatic, suggested or backfill match: the speaker keeps (or, for a
-    /// proposal, takes) the person's name as `nameLabel` ("You" for you), and its voice becomes
-    /// an exemplar of the person.
+    /// proposal, takes) the person's name as `nameLabel` ("You" for you), its voice becomes an
+    /// exemplar of the person, and anyone but you joins the meeting's people unless they
+    /// attend, as naming by hand does (`addMeetingSpeakerPerson`). Every confirmation goes
+    /// through here: the bubble and the Speakers list, a suggestion's accept, the backfill's
+    /// accept and a re-transcription's re-applied name.
     public func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String, now: Date = Date()) throws {
+        // Checked first, so a confirmation that would fail adds nobody to the meeting.
+        let attendee = try withChatDatabase { db -> String? in
+            guard let row = try Self.currentSpeakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey }),
+                  [.auto, .suggested, .backfill].contains(row.assignment), let personID = row.personID
+            else { throw MeetingSpeakerNamingError.speakerNotFound }
+            guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
+            _ = try Self.editableTranscript(meetingID: meetingID, db: db)
+            return personID == (try Self.selfPersonID(db: db)) ? nil : personID
+        }
+        if let attendee {
+            _ = try addMeetingSpeakerPerson(meetingID: meetingID, .existing(personID: attendee))
+        }
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
