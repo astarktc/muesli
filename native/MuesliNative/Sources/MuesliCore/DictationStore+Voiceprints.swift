@@ -162,12 +162,13 @@ extension DictationStore {
         nameLabel: String,
         now: Date = Date()
     ) throws {
-        guard MeetingSpeakerLabels.isNameLabel(nameLabel) else { throw MeetingSpeakerNamingError.invalidName }
         try withChatDatabase { db in
             try Self.voiceTransaction(db: db) {
                 try Self.createSpeakerTables(db: db)
                 guard try !Self.voiceRows("SELECT 1 FROM meeting_people WHERE id = ?", [.text(personID)], db: db) { _ in true }.isEmpty
                 else { throw MeetingSpeakerNamingError.personNotFound }
+                // A name, or "You" for you ("This is me").
+                guard try Self.isAcceptableLabel(nameLabel, for: personID, db: db) else { throw MeetingSpeakerNamingError.invalidName }
                 let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
                 let speaker = try Self.speakerForLabel(label, at: timestamp, meetingID: meetingID, transcript: transcript, db: db)
                 let lineTimes = try relabel(speaker, to: nameLabel, meetingID: meetingID, transcript: transcript, db: db)
@@ -339,20 +340,17 @@ extension DictationStore {
     // MARK: - Recognition
 
     /// Matches each recorded voice and applies the decisions to the rows and the transcript.
-    private func recognize(
+    /// `candidates` replaces the usual people (`voiceCandidates`) when given.
+    func recognize(
         _ recorded: [(MeetingSpeakerObservation, [String])], meetingID: Int64, channel: String,
-        transcript: String, now: Date, db: OpaquePointer?
+        transcript: String, now: Date, db: OpaquePointer?,
+        candidates: (people: [SpeakerVoiceprintMatcher.Person], field: SpeakerVoiceprintMatcher.Field)? = nil
     ) throws -> String {
-        let exemplars = try Self.exemplarRows(db: db)
-        guard !exemplars.isEmpty else { return transcript }
-        let attendees = Set(try Self.voiceRows("""
-            SELECT DISTINCT person_id FROM meeting_participants
-            WHERE meeting_id = ? AND is_suppressed = 0 AND source = 'calendar' AND person_id IS NOT NULL
-            """, [.integer(meetingID)], db: db) { $0.text(0) }.compactMap { $0 }.map { try Self.resolvedPersonID($0, db: db) })
-        let field: SpeakerVoiceprintMatcher.Field = attendees.isEmpty ? .everyone : .attendees
-        let people = Dictionary(grouping: exemplars, by: \.personID)
-            .filter { field == .everyone || attendees.contains($0.key) }
-            .map { SpeakerVoiceprintMatcher.Person(personID: $0.key, exemplars: $0.value.map(\.embedding)) }
+        // The call's speakers may be anyone but you; the room's microphone speakers are
+        // matched against your voice only, which shows as "You".
+        let isOwnSide = channel == "mic"
+        let (people, field) = try candidates ?? Self.voiceCandidates(meetingID: meetingID, ownVoice: isOwnSide, db: db)
+        guard !people.isEmpty else { return transcript }
         var transcript = transcript
         for (observation, lineTimes) in recorded {
             guard let centroid = observation.centroid.flatMap(SpeakerVoiceVector.normalized),
@@ -364,7 +362,7 @@ extension DictationStore {
                 let name = try Self.voiceRows("SELECT display_name FROM meeting_people WHERE id = ?", [.text(personID)], db: db) {
                     $0.text(0)
                 }.first ?? nil
-                if let label = name.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:)) {
+                if let label = isOwnSide ? Self.selfLabel : name.flatMap(MeetingSpeakerLabels.nameLabel(forDisplayName:)) {
                     transcript = MeetingSpeakerRewrite.rewrite(transcript, label: observation.key, to: label, onlyAt: Set(lineTimes)).transcript
                     try Self.upsertSpeaker(meetingID: meetingID, key: observation.key, label: label, channel: channel,
                                            personID: personID, assignment: .auto, score: Double(score),
@@ -555,7 +553,7 @@ extension DictationStore {
     }
 
     /// The same columns `updateMeetingTranscript` writes, through the search index's write step.
-    private func writeTranscript(_ transcript: String, meetingID: Int64, db: OpaquePointer?) throws {
+    func writeTranscript(_ transcript: String, meetingID: Int64, db: OpaquePointer?) throws {
         let notes = try Self.voiceRows("SELECT manual_notes FROM meetings WHERE id = ?", [.integer(meetingID)], db: db) {
             $0.text(0) ?? ""
         }.first ?? ""

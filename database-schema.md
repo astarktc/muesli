@@ -322,6 +322,9 @@ meeting, or iPhone meeting record.
   `note_only`, or `failed`)
 - Origin/type: `source` (`meeting`, `audio_import`, or `ios`)
 - Local files: `mic_audio_path`, `system_audio_path`, `saved_recording_path`
+  (our voiceprints patch writes `system_audio_path`: the call's own track,
+  `<recording>.system.wav` beside a saved recording, while "Keep the call's
+  audio track" is on; deleting the meeting or declining its recording deletes it)
 - Local visual context: `visual_context` (serialized metadata; video files remain
   outside SQLite)
 - Calendar snapshot: `calendar_event_id`, `calendar_occurrence_key`,
@@ -577,8 +580,11 @@ transaction, readers treat a missing table as empty, and it has no foreign key
 | `updated_at` | Unix seconds. |
 
 A live meeting writes one row per system-audio speaker with lines when it
-stops; a resumed meeting numbers its new speakers on from the earlier ones. A
-re-transcription deletes the meeting's rows. The backfill of past meetings
+stops, and with "Identify in-room speakers" on one `mic` row per in-room
+speaker; a resumed meeting numbers its new call speakers on from the earlier
+ones. A re-transcription replaces the meeting's rows with `mix` rows for its
+new labels and gives names back by voice (`auto`, or `suggested` when weaker),
+matching the new voices against the old rows' named people. The backfill of past meetings
 writes one `mix` row per voice label the live transcript already has ("You",
 "Speaker N", "Local speaker N"), keyed and labelled as the transcript has it,
 with the voice of the saved recording's cluster aligned to that label's lines,

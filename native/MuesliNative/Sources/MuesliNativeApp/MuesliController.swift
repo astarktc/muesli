@@ -7176,9 +7176,11 @@ public final class MuesliController: NSObject {
                 self.appState.meetingRetranscriptions[meeting.id]?.fraction = 0
                 self.appState.meetingRetranscriptions[meeting.id]?.message = "Loading speaker identification…"
                 let coordinator = self.transcriptionCoordinator
+                // Voiceprints patch: keep the speakers' voices to give names back afterwards.
+                let speakerVoices = OSAllocatedUnfairLock<RecordedAudioDiarizationResult?>(initialState: nil)
                 let diarization = try await RecordedTranscriptDiarization.apply(to: transcription) { [weak self] in
                     await coordinator.preloadDiarizer(trigger: .retranscription)
-                    return try await coordinator.diarizeRecordedAudio(
+                    let result = try await coordinator.diarizeRecordedAudioWithCentroids(
                         at: recordingURL,
                         progress: { [weak self] fraction in
                             await MainActor.run {
@@ -7187,6 +7189,8 @@ public final class MuesliController: NSObject {
                             }
                         }
                     )
+                    speakerVoices.withLock { $0 = result }
+                    return result.segments
                 }
                 try Task.checkCancellation()
                 rawTranscript = diarization.transcript
@@ -7238,7 +7242,7 @@ public final class MuesliController: NSObject {
                     if error is CancellationError { throw error }
                     throw MeetingRetranscriptionError.failedToSave(underlying: error)
                 }
-                self.meetingWasRetranscribed(meetingID: meeting.id)
+                self.meetingWasRetranscribed(meetingID: meeting.id, voices: speakerVoices.withLock { $0 })
 
                 if let summaryFailureWarning {
                     let previousWarning = self.appState.meetingRetranscriptions[meeting.id]?.warning
@@ -7949,6 +7953,7 @@ public final class MuesliController: NSObject {
                try shouldDeleteSavedMeetingRecording(at: savedRecordingPath, excluding: id) {
                 try deleteSavedMeetingRecording(at: savedRecordingPath)
             }
+            deleteKeptSystemAudio(at: meeting.systemAudioPath)
             try dictationStore.deleteMeeting(id: id)
             purgeOrphanedVoiceData()
             if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
@@ -9028,9 +9033,9 @@ public final class MuesliController: NSObject {
                     guard let self else { return [] }
                     return await self.summaryParticipantNames(meetingID: meetingID)
                 }
-                meetingSession.meetingSpeakersRecorder = { [weak self] transcript, observations in
+                meetingSession.meetingSpeakersRecorder = { [weak self] transcript, system, mic in
                     guard let self else { return transcript }
-                    return await self.recordMeetingSpeakers(meetingID: meetingID, transcript: transcript, observations: observations)
+                    return await self.recordMeetingSpeakers(meetingID: meetingID, transcript: transcript, system: system, mic: mic)
                 }
                 meetingSession.liveTitleProvider = { [weak self] in
                     await MainActor.run {
@@ -9977,7 +9982,11 @@ public final class MuesliController: NSObject {
         let meetingID: Int64
         let savedRecordingPath = preparedRecordingSave.path
         let recordingSaveError = preparedRecordingSave.error
+        // Voiceprints patch: keep the call's own track beside the saved recording.
+        let previousSystemAudioPath = existingMeetingID.flatMap { meeting(id: $0)?.systemAudioPath }
+        let systemAudioPath = keepMeetingSystemAudio(result.systemRecordingURL, besideRecording: savedRecordingPath)
 
+        do {
         if let existingMeetingID {
             let persistedTitle = completedLiveMeetingTitle(for: result, existingMeetingID: existingMeetingID)
             let durationOverride = pendingResumePriorTranscript[existingMeetingID] == nil
@@ -9993,7 +10002,7 @@ public final class MuesliController: NSObject {
                 rawTranscript: result.rawTranscript,
                 formattedNotes: result.formattedNotes,
                 micAudioPath: nil,
-                systemAudioPath: nil,
+                systemAudioPath: systemAudioPath,
                 savedRecordingPath: savedRecordingPath,
                 selectedTemplateID: result.templateSnapshot.id,
                 selectedTemplateName: result.templateSnapshot.name,
@@ -10013,7 +10022,7 @@ public final class MuesliController: NSObject {
                 rawTranscript: result.rawTranscript,
                 formattedNotes: result.formattedNotes,
                 micAudioPath: nil,
-                systemAudioPath: nil,
+                systemAudioPath: systemAudioPath,
                 savedRecordingPath: savedRecordingPath,
                 selectedTemplateID: result.templateSnapshot.id,
                 selectedTemplateName: result.templateSnapshot.name,
@@ -10021,6 +10030,14 @@ public final class MuesliController: NSObject {
                 selectedTemplatePrompt: result.templateSnapshot.prompt,
                 visualContext: result.visualContext
             )
+        }
+        } catch {
+            deleteKeptSystemAudio(at: systemAudioPath)
+            throw error
+        }
+        // A resumed meeting's earlier track is replaced, never left behind.
+        if let previousSystemAudioPath, previousSystemAudioPath != systemAudioPath {
+            deleteKeptSystemAudio(at: previousSystemAudioPath)
         }
         scheduleICloudSyncAfterLocalChange()
         return CompletedMeetingPersistenceResult(meetingID: meetingID, recordingSaveError: recordingSaveError)
@@ -10313,6 +10330,11 @@ public final class MuesliController: NSObject {
                     } catch {
                         try? self.dictationStore.updateMeetingSavedRecordingPath(id: id, path: path)
                         throw error
+                    }
+                    // Declining the recording declines the call's track too.
+                    if let systemAudioPath = current.systemAudioPath {
+                        try? self.dictationStore.updateMeetingSystemAudioPath(id: id, path: nil)
+                        self.deleteKeptSystemAudio(at: systemAudioPath)
                     }
                     self.syncAppState()
                 }
