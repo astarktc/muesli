@@ -38,6 +38,16 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
+    /// Confirms an automatic or suggested match under `nameLabel`; its voice becomes an exemplar.
+    func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String) async throws {
+        try await onSpeakerStore {
+            try $0.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey, nameLabel: nameLabel)
+        }
+        speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
+    }
+
+    /// Undoes an automatic name or rejects a suggestion (the person is not offered again for
+    /// this speaker), or removes a name given by hand.
     func unnameMeetingSpeaker(meetingID: Int64, speakerKey: String) async throws {
         try await onSpeakerStore { try $0.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: speakerKey) }
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
@@ -51,6 +61,8 @@ extension MuesliController {
         transcript: String,
         observations: [MeetingSpeakerObservation]
     ) async -> String {
+        // Calendar people decide who a voice may be; let their persistence finish first.
+        _ = try? await meetingParticipants(meetingID: meetingID)
         do {
             return try await onSpeakerStore {
                 try $0.recordMeetingSpeakers(meetingID: meetingID, transcript: transcript, observations: observations)

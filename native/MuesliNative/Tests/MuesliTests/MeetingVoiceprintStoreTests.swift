@@ -134,6 +134,89 @@ struct MeetingVoiceprintStoreTests {
         #expect(try store.purgeOrphanedVoiceData() == (speakers: 0, voiceprints: 1))
     }
 
+    /// Enrolls Ada (voice on axis 0) by naming Speaker 1 of a first meeting; returns her id.
+    private func enrollAda(_ store: DictationStore) throws -> String {
+        let first = try recordMeeting(store)
+        let ada = try store.addMeetingSpeakerPerson(meetingID: first, .new(displayName: "Ada Lovelace"))
+        try store.nameMeetingSpeaker(meetingID: first, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        return ada
+    }
+
+    private func recordLater(_ store: DictationStore, adaSimilarity: Float, invite ada: String?) throws -> (Int64, String) {
+        let meetingID = try makeMeeting(store)
+        if let ada {
+            try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [.init(
+                participantIdentifier: "email:ada@example.test", displayName: "Ada Lovelace",
+                emailAddress: "ada@example.test", personID: ada)])
+        }
+        let saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: Self.transcript, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: SpeakerVoiceprintMatcherTests.voice(0, adaSimilarity), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: Self.voice(1), speechSeconds: 30),
+        ])
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: saved)
+        return (meetingID, saved)
+    }
+
+    @Test("a voice matching an invited person is named at stop, and becomes a voice only once confirmed")
+    func autoNameAtStop() throws {
+        let store = try makeStore()
+        let ada = try enrollAda(store)
+        let (meetingID, saved) = try recordLater(store, adaSimilarity: 0.9, invite: ada)
+        #expect(saved == """
+        [10:00:00] You: Morning.
+        [10:00:02] Ada Lovelace: Hello from one.
+        [10:00:05] Speaker 2: Hello from two.
+        """)
+        let row = try #require(store.meetingSpeakers(meetingID: meetingID).first)
+        #expect(row.assignment == .auto && row.personID == ada && row.label == "Ada Lovelace")
+        #expect(try store.voiceprintCount(personID: ada) == 1, "an unconfirmed match adds no voice")
+
+        try store.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1", nameLabel: "Ada Lovelace")
+        #expect(try store.meetingSpeakers(meetingID: meetingID).first?.assignment == .confirmed)
+        #expect(try store.voiceprintCount(personID: ada) == 2)
+    }
+
+    @Test("an invited meeting considers only its invitees; a meeting without invites considers everyone")
+    func onlyInviteesAreCandidates() throws {
+        let store = try makeStore()
+        let ada = try enrollAda(store)
+        let graceMeeting = try recordMeeting(store, voice: Self.voice(1))
+        let grace = try store.addMeetingSpeakerPerson(meetingID: graceMeeting, .new(displayName: "Grace Hopper"))
+        try store.nameMeetingSpeaker(meetingID: graceMeeting, label: "Speaker 1", personID: grace, nameLabel: "Grace Hopper")
+
+        let (invited, _) = try recordLater(store, adaSimilarity: 0.9, invite: ada)
+        #expect(try store.meetingSpeakers(meetingID: invited).map(\.assignment) == [.auto, nil])
+        let (uninvited, _) = try recordLater(store, adaSimilarity: 0.9, invite: nil)
+        #expect(try store.meetingSpeakers(meetingID: uninvited).map(\.personID) == [ada, grace])
+    }
+
+    @Test("undoing an automatic name restores the label and does not offer the person again")
+    func undoAutoName() throws {
+        let store = try makeStore()
+        let ada = try enrollAda(store)
+        let (meetingID, _) = try recordLater(store, adaSimilarity: 0.9, invite: ada)
+        try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == Self.transcript)
+        let row = try #require(store.meetingSpeakers(meetingID: meetingID).first)
+        #expect(row.assignment == .rejected && row.personID == ada && !row.isNamed)
+        #expect(try store.voiceprintCount(personID: ada) == 1)
+    }
+
+    @Test("without an invite the stricter bar leaves a 0.70 match as a suggestion, named once accepted")
+    func suggestionWithoutInvite() throws {
+        let store = try makeStore()
+        let ada = try enrollAda(store)
+        let (meetingID, saved) = try recordLater(store, adaSimilarity: 0.70, invite: nil)
+        #expect(saved == Self.transcript)
+        let row = try #require(store.meetingSpeakers(meetingID: meetingID).first)
+        #expect(row.assignment == .suggested && row.personID == ada && row.label == "Speaker 1")
+        #expect(try store.voiceprintCount(personID: ada) == 1)
+
+        try store.confirmMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1", nameLabel: "Ada Lovelace")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript.contains("[10:00:02] Ada Lovelace: Hello from one.") == true)
+        #expect(try store.voiceprintCount(personID: ada) == 2)
+    }
+
     @Test("Forget voice deletes every exemplar of the person and keeps the names")
     func forgetVoice() throws {
         let store = try makeStore()
