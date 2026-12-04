@@ -870,6 +870,7 @@ struct MeetingDetailView: View {
                         meetingID: meeting.id,
                         transcript: meeting.rawTranscript,
                         controller: controller,
+                        speakerNamingEnabled: meeting.status != .recording && meeting.status != .processing,
                         highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil },
                         onTranscriptUpdated: { updatedTranscript in
                             editableTranscript = updatedTranscript
@@ -2918,6 +2919,7 @@ private struct MeetingTranscriptView: View {
     let meetingID: Int64
     let transcript: String
     let controller: MuesliController
+    var speakerNamingEnabled = false
     var highlightedRange: NSRange? = nil
     var onTranscriptUpdated: ((String) -> Void)? = nil
 
@@ -2929,11 +2931,13 @@ private struct MeetingTranscriptView: View {
     @State private var mutationToken = UUID()
     @State private var isMutatingSpeaker = false
     @State private var speakerMutationError: String?
+    @State private var speakerNames: MeetingSpeakerNamingModel?
 
     init(
         meetingID: Int64,
         transcript: String,
         controller: MuesliController,
+        speakerNamingEnabled: Bool = false,
         highlightedRange: NSRange? = nil,
         onTranscriptUpdated: ((String) -> Void)? = nil
     ) {
@@ -2941,9 +2945,11 @@ private struct MeetingTranscriptView: View {
         self.transcript = transcript
         self.controller = controller
         self.highlightedRange = highlightedRange
+        self.speakerNamingEnabled = speakerNamingEnabled
         self.onTranscriptUpdated = onTranscriptUpdated
         _displayedTranscript = State(initialValue: transcript)
         _messages = State(initialValue: TranscriptChatMessage.messages(from: transcript))
+        _speakerNames = State(initialValue: MeetingSpeakerNamingModel(controller: controller))
     }
 
     var body: some View {
@@ -3038,6 +3044,7 @@ private struct MeetingTranscriptView: View {
                                 }
                             }
                         )
+                        .modifier(MeetingSpeakerBubbleMenu(message: message, model: speakerNames, isEnabled: speakerNamingEnabled))
                         .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
                         .id(message.id)
                     }
@@ -3085,6 +3092,7 @@ private struct MeetingTranscriptView: View {
             speakerMutationError = nil
         }
         }
+        .modifier(MeetingSpeakerNamingHost(model: speakerNames, meetingID: meetingID))
     }
 
     private var highlightedMessageID: Int? {
