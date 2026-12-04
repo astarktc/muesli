@@ -176,6 +176,28 @@ struct MeetingVoiceprintStoreTests {
         #expect(try store.voiceprintCount(personID: ada) == 2)
     }
 
+    @Test("a person the diarizer split in two names both clusters at one stop")
+    func manyToOne() throws {
+        let store = try makeStore()
+        let ada = try enrollAda(store)
+        let meetingID = try makeMeeting(store)
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [.init(
+            participantIdentifier: "email:ada@example.test", displayName: "Ada Lovelace",
+            emailAddress: "ada@example.test", personID: ada)])
+        let saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: Self.transcript, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: SpeakerVoiceprintMatcherTests.voice(0, 0.9, towards: 254), speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: SpeakerVoiceprintMatcherTests.voice(0, 0.8, towards: 253), speechSeconds: 30),
+        ])
+        #expect(saved == """
+        [10:00:00] You: Morning.
+        [10:00:02] Ada Lovelace: Hello from one.
+        [10:00:05] Ada Lovelace: Hello from two.
+        """)
+        let rows = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(rows.map(\.assignment) == [.auto, .auto])
+        #expect(rows.map(\.personID) == [ada, ada])
+    }
+
     @Test("an invited meeting considers only its invitees; a meeting without invites considers everyone")
     func onlyInviteesAreCandidates() throws {
         let store = try makeStore()
