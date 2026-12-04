@@ -2485,6 +2485,13 @@ struct SettingsView: View {
                     ) {
                         settingsControl("recording_format")
                     }
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsCompactRow(
+                        "Keep the call's audio track",
+                        description: "Saves the other side's audio beside the recording (about 115 MB an hour), for identifying speakers later. Deleted with the meeting."
+                    ) {
+                        settingsControl("keep_system_audio")
+                    }
                 }
             }
 

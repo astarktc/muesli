@@ -2321,6 +2321,9 @@ struct AppConfig: Codable, Equatable {
     var meetingRecordingFileFormat: String = MeetingRecordingFileFormat.m4a.rawValue
     /// Splits microphone audio into "Local speaker N" labels for in-person meetings.
     var diarizeMicrophoneAudio: Bool = false
+    /// Voiceprints patch: keeps the call's own audio (the system track, 16 kHz mono WAV,
+    /// about 115 MB/h) beside a meeting's saved recording, in `system_audio_path`.
+    var keepMeetingSystemAudio: Bool = true
     var waveformCacheOrphanCleanupMigrationApplied: Bool = false
     var darkMode: Bool = true
     var followSystemAppearance: Bool = false
@@ -2537,6 +2540,7 @@ struct AppConfig: Codable, Equatable {
         case meetingRecordingSavePolicy = "meeting_recording_save_policy"
         case meetingRecordingFileFormat = "meeting_recording_file_format"
         case diarizeMicrophoneAudio = "diarize_microphone_audio"
+        case keepMeetingSystemAudio = "keep_meeting_system_audio"
         case waveformCacheOrphanCleanupMigrationApplied = "waveform_cache_orphan_cleanup_migration_applied"
         case darkMode = "dark_mode"
         case followSystemAppearance = "follow_system_appearance"
@@ -2772,6 +2776,7 @@ struct AppConfig: Codable, Equatable {
         meetingRecordingFileFormat = MeetingRecordingFileFormat(rawValue: decodedMeetingRecordingFileFormat)?.rawValue
             ?? defaults.meetingRecordingFileFormat
         diarizeMicrophoneAudio = (try? c.decode(Bool.self, forKey: .diarizeMicrophoneAudio)) ?? defaults.diarizeMicrophoneAudio
+        keepMeetingSystemAudio = (try? c.decode(Bool.self, forKey: .keepMeetingSystemAudio)) ?? defaults.keepMeetingSystemAudio
         waveformCacheOrphanCleanupMigrationApplied =
             (try? c.decode(Bool.self, forKey: .waveformCacheOrphanCleanupMigrationApplied))
             ?? defaults.waveformCacheOrphanCleanupMigrationApplied

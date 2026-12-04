@@ -656,6 +656,7 @@ extension MuesliController {
         toggle("auto_record_detected_meetings", "Auto-record detected meetings", \.autoRecordDetectedMeetings)
         toggle("meeting_hook", "Post-meeting hook", \.meetingHookEnabled)
         toggle("diarize_microphone", "Identify in-room speakers", \.diarizeMicrophoneAudio)
+        toggle("keep_system_audio", "Keep the call's audio track", \.keepMeetingSystemAudio)
         menu("recording_policy", "Save meeting recordings", MeetingRecordingSavePolicy.allCases, \.meetingRecordingSavePolicy, title: { $0 == .prompt ? "Ask every time" : $0.rawValue.capitalized })
         menu("meeting_reminder_time", "Meeting reminder timing", ScheduledMeetingNotificationLeadTime.allCases, \.scheduledMeetingNotificationLeadTime,
              title: { $0 == .atStart ? "At start" : "\(Int($0.seconds / 60)) minutes before" })

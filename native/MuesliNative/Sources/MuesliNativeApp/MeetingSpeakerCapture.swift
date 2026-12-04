@@ -7,9 +7,10 @@ import MuesliCore
 enum MeetingSpeakerCapture {
     static func observations(
         segments: [TimedSpeakerSegment],
-        centroids: [String: [Float]]
+        centroids: [String: [Float]],
+        labels: [String: String]? = nil
     ) -> [MeetingSpeakerObservation] {
-        let labels = TranscriptFormatter.speakerLabels(for: segments)
+        let labels = labels ?? TranscriptFormatter.speakerLabels(for: segments)
         var seconds: [String: Double] = [:]
         for segment in segments {
             seconds[segment.speakerId, default: 0] += Double(max(0, segment.durationSeconds))
@@ -23,7 +24,21 @@ enum MeetingSpeakerCapture {
                     speechSeconds: speech
                 )
             }
-            .sorted { (MeetingSpeakerLabels.systemSpeakerNumber($0.key) ?? .max) < (MeetingSpeakerLabels.systemSpeakerNumber($1.key) ?? .max) }
+            .sorted { Self.number($0.key) < Self.number($1.key) }
+    }
+
+    /// The room microphone's speakers ("Local speaker N") at stop, labelled as `merge` labels them.
+    static func micObservations(
+        segments: [TimedSpeakerSegment]?,
+        centroids: [String: [Float]]
+    ) -> [MeetingSpeakerObservation] {
+        let labels = TranscriptFormatter.localSpeakerLabels(for: segments)
+        guard !labels.isEmpty, let segments else { return [] }
+        return observations(segments: segments, centroids: centroids, labels: labels)
+    }
+
+    private static func number(_ label: String) -> Int {
+        Int(label.split(separator: " ").last ?? "") ?? .max
     }
 
     /// The backfill's speakers of a past meeting: each voice label of its live transcript the

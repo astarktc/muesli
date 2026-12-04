@@ -38,6 +38,16 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
+    /// "This is me": the speaker whose lines carry `label` becomes you, shown as "You", and its
+    /// voice an exemplar of yours. You must have been chosen (`setSelfPerson`).
+    func nameMeetingSpeakerAsMe(meetingID: Int64, label: String, at timestamp: String?) async throws {
+        try await onSpeakerStore { store in
+            guard let me = try store.selfPerson() else { throw MeetingSpeakerNamingError.personNotFound }
+            try store.nameMeetingSpeaker(meetingID: meetingID, label: label, at: timestamp, personID: me.personID, nameLabel: "You")
+        }
+        speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
+    }
+
     /// Confirms an automatic or suggested match under `nameLabel`; its voice becomes an exemplar.
     func confirmMeetingSpeaker(meetingID: Int64, speakerKey: String, nameLabel: String) async throws {
         try await onSpeakerStore {
@@ -61,23 +71,28 @@ extension MuesliController {
     }
 
     /// The stop path's hook (`MeetingSession.meetingSpeakersRecorder`): records the meeting's
-    /// speakers and returns the transcript to keep. On a store failure the transcript stays
-    /// as diarized.
+    /// call speakers, then its in-room microphone speakers, and returns the transcript to keep.
+    /// On a store failure the transcript stays as diarized.
     func recordMeetingSpeakers(
         meetingID: Int64,
         transcript: String,
-        observations: [MeetingSpeakerObservation]
+        system: [MeetingSpeakerObservation],
+        mic: [MeetingSpeakerObservation] = []
     ) async -> String {
         // Calendar people decide who a voice may be; let their persistence finish first.
         _ = try? await meetingParticipants(meetingID: meetingID)
-        do {
-            return try await onSpeakerStore {
-                try $0.recordMeetingSpeakers(meetingID: meetingID, transcript: transcript, observations: observations)
+        var transcript = transcript
+        for (channel, observations) in [("system", system), ("mic", mic)] where !observations.isEmpty {
+            do {
+                let current = transcript
+                transcript = try await onSpeakerStore {
+                    try $0.recordMeetingSpeakers(meetingID: meetingID, transcript: current, channel: channel, observations: observations)
+                }
+            } catch {
+                fputs("[speakers] meeting \(meetingID): could not record \(observations.count) \(channel) speakers\n", stderr)
             }
-        } catch {
-            fputs("[speakers] meeting \(meetingID): could not record \(observations.count) speakers\n", stderr)
-            return transcript
         }
+        return transcript
     }
 
     func voiceprintCount(personID: String) async -> Int {
@@ -106,11 +121,23 @@ extension MuesliController {
     }
 
     /// A re-transcription relabels every speaker, so the meeting's speaker rows no longer
-    /// describe its transcript.
-    func meetingWasRetranscribed(meetingID: Int64) {
+    /// describe its transcript. With the re-transcription's voices, the rows are replaced and
+    /// names come back by voice (`rerecordMeetingSpeakers`); without them, the rows go.
+    func meetingWasRetranscribed(meetingID: Int64, voices: RecordedAudioDiarizationResult? = nil) {
         Task {
-            try? await onSpeakerStore { try $0.deleteMeetingSpeakers(meetingID: meetingID) }
-            speakerNamesDidChange(meetingID: meetingID, transcriptChanged: false)
+            if let voices {
+                // Labelled exactly as the re-transcription's formatter labelled them.
+                let observations = MeetingSpeakerCapture.observations(segments: voices.segments, centroids: voices.speakerCentroids)
+                do {
+                    try await onSpeakerStore { try $0.rerecordMeetingSpeakers(meetingID: meetingID, observations: observations) }
+                } catch {
+                    fputs("[speakers] meeting \(meetingID): could not re-record \(observations.count) speakers after re-transcription\n", stderr)
+                    try? await onSpeakerStore { try $0.deleteMeetingSpeakers(meetingID: meetingID) }
+                }
+            } else {
+                try? await onSpeakerStore { try $0.deleteMeetingSpeakers(meetingID: meetingID) }
+            }
+            speakerNamesDidChange(meetingID: meetingID, transcriptChanged: voices != nil)
         }
     }
 
