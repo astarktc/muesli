@@ -589,7 +589,12 @@ writes one `mix` row per voice label the live transcript already has ("You",
 "Speaker N", "Local speaker N"), keyed and labelled as the transcript has it,
 with the voice of the saved recording's cluster aligned to that label's lines,
 and proposes people (`backfill` or `suggested`); only an accepted proposal
-changes the transcript. A meeting with rows is not backfilled again. Each
+changes the transcript. A meeting with rows is not backfilled again. Other
+writers of `raw_transcript` (Edit Transcript, Send's Replace, sync) do not
+touch these rows; reads and every mutation check them against the transcript
+as it is (`MeetingSpeaker.reconciled`): a row keeps the lines that still carry
+its label, follows its lines without a person when they all carry another
+label, and is deleted otherwise. Each
 person's voices are in `muesli_voiceprints`, created the same way:
 
 | Column | Meaning |
