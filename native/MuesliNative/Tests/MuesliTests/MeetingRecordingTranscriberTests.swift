@@ -336,6 +336,35 @@ struct MeetingRecordingTranscriberTests {
         #expect(count == 3)
         #expect(abs(end - 23) < 0.1)
     }
+
+    // Ported from upstream PR #782 (MIT).
+    @Test("diarization session accumulates duration-weighted unit speaker centroids across windows")
+    func speakerCentroidsAcrossWindows() throws {
+        let session = RecordedAudioDiarizationSession(manager: DiarizerManager())
+        let window1 = [
+            // A padded tail beyond the window end (10 s) weighs 10 s, not 12.
+            TimedSpeakerSegment(speakerId: "a", embedding: [3, 0], startTimeSeconds: 0, endTimeSeconds: 12, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "b", embedding: [0, 0], startTimeSeconds: 0, endTimeSeconds: 5, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "a", embedding: [.nan, 1], startTimeSeconds: 2, endTimeSeconds: 4, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "c", embedding: [1, 0], startTimeSeconds: 12, endTimeSeconds: 15, qualityScore: 1),
+        ]
+        let window2 = [
+            // A start before the window start (10 s) weighs [10, 15] = 5 s.
+            TimedSpeakerSegment(speakerId: "a", embedding: [0, 5], startTimeSeconds: 8, endTimeSeconds: 15, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "d", embedding: [0, 4], startTimeSeconds: 11, endTimeSeconds: 16, qualityScore: 1),
+        ]
+        session.accumulateCentroids(from: window1, start: 0, end: 10)
+        session.accumulateCentroids(from: window2, start: 10, end: 20)
+
+        let centroids = session.speakerCentroids()
+        #expect(Set(centroids.keys) == ["a", "d"])
+        let a = try #require(centroids["a"])
+        let norm = Float(10 * 10 + 5 * 5).squareRoot()
+        #expect(abs(a[0] - 10 / norm) < 0.0001)
+        #expect(abs(a[1] - 5 / norm) < 0.0001)
+        let d = try #require(centroids["d"])
+        #expect(abs(d[0]) < 0.0001 && abs(d[1] - 1) < 0.0001)
+    }
 }
 
 private actor RecordingWindowProbe {

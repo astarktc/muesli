@@ -43,6 +43,58 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
+    /// The stop path's hook (`MeetingSession.meetingSpeakersRecorder`): records the meeting's
+    /// speakers and returns the transcript to keep. On a store failure the transcript stays
+    /// as diarized.
+    func recordMeetingSpeakers(
+        meetingID: Int64,
+        transcript: String,
+        observations: [MeetingSpeakerObservation]
+    ) async -> String {
+        do {
+            return try await onSpeakerStore {
+                try $0.recordMeetingSpeakers(meetingID: meetingID, transcript: transcript, observations: observations)
+            }
+        } catch {
+            fputs("[speakers] meeting \(meetingID): could not record \(observations.count) speakers\n", stderr)
+            return transcript
+        }
+    }
+
+    func voiceprintCount(personID: String) async -> Int {
+        (try? await onSpeakerStore { try $0.voiceprintCount(personID: personID) }) ?? 0
+    }
+
+    /// "Forget voice": deletes the person's exemplars.
+    func forgetVoice(personID: String) async throws {
+        let removed = try await onSpeakerStore { try $0.forgetVoice(personID: personID) }
+        fputs("[speakers] forgot \(removed) voiceprints\n", stderr)
+        speakerNamesDidChange(meetingID: nil, transcriptChanged: false)
+    }
+
+    /// The purge sweep: at launch and after meetings are deleted or cleared.
+    func purgeOrphanedVoiceData() {
+        Task {
+            do {
+                let removed = try await onSpeakerStore { try $0.purgeOrphanedVoiceData() }
+                if removed.speakers + removed.voiceprints > 0 {
+                    fputs("[speakers] purged \(removed.speakers) speaker rows, \(removed.voiceprints) voiceprints\n", stderr)
+                }
+            } catch {
+                fputs("[speakers] purge failed\n", stderr)
+            }
+        }
+    }
+
+    /// A re-transcription relabels every speaker, so the meeting's speaker rows no longer
+    /// describe its transcript.
+    func meetingWasRetranscribed(meetingID: Int64) {
+        Task {
+            try? await onSpeakerStore { try $0.deleteMeetingSpeakers(meetingID: meetingID) }
+            speakerNamesDidChange(meetingID: meetingID, transcriptChanged: false)
+        }
+    }
+
     func speakerNamesDidChange(meetingID: Int64?, transcriptChanged: Bool) {
         if transcriptChanged { syncAppState() }
         NotificationCenter.default.post(name: .meetingSpeakersDidChange, object: meetingID)

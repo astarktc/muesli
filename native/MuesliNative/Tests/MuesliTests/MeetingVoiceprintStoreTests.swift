@@ -1,0 +1,192 @@
+import Foundation
+@testable import MuesliCore
+import SQLite3
+import Testing
+
+/// Voices recorded at meeting stop, exemplars stored on confirmation, People merges, the purge
+/// sweep and "Forget voice". Vectors, names and transcripts are synthetic.
+@Suite("Meeting voiceprint store", .serialized)
+struct MeetingVoiceprintStoreTests {
+    private static let transcript = """
+    [10:00:00] You: Morning.
+    [10:00:02] Speaker 1: Hello from one.
+    [10:00:05] Speaker 2: Hello from two.
+    """
+
+    private func makeStore() throws -> DictationStore {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-voiceprints-\(UUID().uuidString).db")
+        let store = DictationStore(databaseURL: url)
+        try store.migrateIfNeeded()
+        return store
+    }
+
+    private func makeMeeting(_ store: DictationStore, transcript: String = "") throws -> Int64 {
+        let start = Date(timeIntervalSince1970: 1_775_000_000)
+        return try store.insertMeeting(
+            title: "Voices", calendarEventID: nil, startTime: start, endTime: start.addingTimeInterval(60),
+            rawTranscript: transcript, formattedNotes: "", micAudioPath: nil, systemAudioPath: nil
+        )
+    }
+
+    /// A synthetic 256-d unit-ish vector pointing mostly along `axis`.
+    static func voice(_ axis: Int, _ noise: Float = 0) -> [Float] {
+        var vector = [Float](repeating: noise, count: 256)
+        vector[axis] = 1
+        return vector
+    }
+
+    /// Records a finished meeting with Speaker 1 (voice on axis 0, 30 s) and Speaker 2 (5 s).
+    private func recordMeeting(_ store: DictationStore, voice: [Float] = voice(0)) throws -> Int64 {
+        let meetingID = try makeMeeting(store)
+        let saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: Self.transcript, observations: [
+            MeetingSpeakerObservation(key: "Speaker 1", centroid: voice, speechSeconds: 30),
+            MeetingSpeakerObservation(key: "Speaker 2", centroid: Self.voice(1), speechSeconds: 5),
+            MeetingSpeakerObservation(key: "Speaker 3", centroid: Self.voice(2), speechSeconds: 40),
+        ])
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: saved)
+        return meetingID
+    }
+
+    @Test("stop records each speaker with lines, with a voice only from 10 s of speech")
+    func recordAtStop() throws {
+        let store = try makeStore()
+        let meetingID = try recordMeeting(store)
+        let speakers = try store.meetingSpeakers(meetingID: meetingID)
+        #expect(speakers.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
+        #expect(speakers.map(\.hasVoice) == [true, false])
+        #expect(speakers.map(\.lineTimes) == [["10:00:02"], ["10:00:05"]])
+        #expect(speakers.allSatisfy { $0.channel == "system" && $0.assignment == nil })
+    }
+
+    @Test("a resumed meeting numbers its new speakers on from the earlier ones")
+    func resumeNumbersOn() throws {
+        let store = try makeStore()
+        let meetingID = try makeMeeting(store, transcript: "[09:00:00] Speaker 1: Before.\n[09:00:03] Speaker 2: Also before.")
+        let saved = try store.recordMeetingSpeakers(meetingID: meetingID, transcript: """
+            [10:00:02] Speaker 1: After one.
+            [10:00:05] Speaker 2: After two.
+            """, observations: [
+                MeetingSpeakerObservation(key: "Speaker 1", centroid: nil, speechSeconds: 3),
+                MeetingSpeakerObservation(key: "Speaker 2", centroid: nil, speechSeconds: 3),
+            ])
+        #expect(saved == "[10:00:02] Speaker 3: After one.\n[10:00:05] Speaker 4: After two.")
+        #expect(try store.meetingSpeakers(meetingID: meetingID).map(\.speakerKey) == ["Speaker 3", "Speaker 4"])
+    }
+
+    @Test("naming stores the speaker's voice as an exemplar; renaming moves it; unnaming removes it")
+    func namingStoresExemplar() throws {
+        let store = try makeStore()
+        let meetingID = try recordMeeting(store)
+        let ada = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
+        let grace = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Grace Hopper"))
+
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 2", personID: ada, nameLabel: "Ada Lovelace")
+        #expect(try store.voiceprintCount(personID: ada) == 0, "under 10 s of speech gives no voice")
+
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        #expect(try store.voiceprintCount(personID: ada) == 1)
+
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Ada Lovelace", at: "10:00:02", personID: grace, nameLabel: "Grace Hopper")
+        #expect(try store.voiceprintCount(personID: ada) == 0)
+        #expect(try store.voiceprintCount(personID: grace) == 1)
+
+        try store.unnameMeetingSpeaker(meetingID: meetingID, speakerKey: "Speaker 1")
+        #expect(try store.voiceprintCount(personID: grace) == 0)
+    }
+
+    @Test("voices follow a People merge and its undo")
+    func merges() throws {
+        let store = try makeStore()
+        let first = try recordMeeting(store)
+        let second = try makeMeeting(store)
+        try store.attachMeetingParticipant(meetingID: first, participant: .init(
+            participantIdentifier: "contact:one", displayName: "Ada Lovelace", emailAddress: "ada@example.test"))
+        try store.attachMeetingParticipant(meetingID: second, participant: .init(
+            participantIdentifier: "email:ada@example.test", displayName: "Ada L", emailAddress: "ada@example.test"))
+        let people = try store.meetingSpeakerPeople(meetingID: first) + store.meetingSpeakerPeople(meetingID: second)
+        let source = try #require(people.first?.personID)
+        let target = try #require(people.last?.personID)
+        try store.nameMeetingSpeaker(meetingID: first, label: "Speaker 1", personID: source, nameLabel: "Ada Lovelace")
+
+        try store.mergeMeetingPeople(targetID: target, sourceID: source)
+        #expect(try store.voiceprintCount(personID: target) == 1)
+        #expect(try store.meetingSpeakers(meetingID: first).first?.personID == target)
+
+        let merge = try #require(store.meetingPeopleMergeHistory().first)
+        try store.undoMeetingPeopleMerge(id: merge.id)
+        #expect(try store.voiceprintCount(personID: target) == 0)
+        #expect(try store.voiceprintCount(personID: source) == 1)
+    }
+
+    @Test("the purge sweep drops a deleted meeting's speakers, and voices whose person is gone")
+    func purgeSweep() throws {
+        let store = try makeStore()
+        let meetingID = try recordMeeting(store)
+        let ada = try store.addMeetingSpeakerPerson(meetingID: meetingID, .new(displayName: "Ada Lovelace"))
+        try store.nameMeetingSpeaker(meetingID: meetingID, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+
+        try store.deleteMeeting(id: meetingID)
+        #expect(try store.purgeOrphanedVoiceData() == (speakers: 2, voiceprints: 0))
+        #expect(try store.meetingSpeakers(meetingID: meetingID).isEmpty)
+        #expect(try store.voiceprintCount(personID: ada) == 1, "a person's voice outlives one meeting")
+
+        try store.clearMeetings()
+        #expect(try store.purgeOrphanedVoiceData() == (speakers: 0, voiceprints: 1))
+    }
+
+    @Test("Forget voice deletes every exemplar of the person and keeps the names")
+    func forgetVoice() throws {
+        let store = try makeStore()
+        let first = try recordMeeting(store)
+        let second = try recordMeeting(store, voice: Self.voice(5))
+        let ada = try store.addMeetingSpeakerPerson(meetingID: first, .new(displayName: "Ada Lovelace"))
+        try store.nameMeetingSpeaker(meetingID: first, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        _ = try store.addMeetingSpeakerPerson(meetingID: second, .existing(personID: ada))
+        try store.nameMeetingSpeaker(meetingID: second, label: "Speaker 1", personID: ada, nameLabel: "Ada Lovelace")
+        #expect(try store.voiceprintCount(personID: ada) == 2)
+
+        #expect(try store.forgetVoice(personID: ada) == 2)
+        #expect(try store.voiceprintCount(personID: ada) == 0)
+        #expect(try store.meetingSpeakers(meetingID: first).first?.label == "Ada Lovelace")
+    }
+}
+
+@Suite("Voiceprint exemplar cap")
+struct VoiceprintExemplarPolicyTests {
+    private func exemplar(_ id: Int64?, _ axes: [Int: Float], manual: Bool = true, at createdAt: Double = 0) -> VoiceprintExemplars.Exemplar {
+        var vector = [Float](repeating: 0, count: 8)
+        for (axis, value) in axes { vector[axis] = value }
+        return .init(id: id, embedding: vector, isManual: manual, createdAt: createdAt)
+    }
+
+    @Test("under the cap every exemplar is added")
+    func underCap() {
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [0: 1]), into: [exemplar(1, [0: 1])], maximum: 2) == .add)
+    }
+
+    @Test("past the cap the most redundant exemplar goes, so each condition keeps one")
+    func dropsMostRedundant() {
+        // 2 and 3 are near-duplicates (one call setup); 1, the oldest, is another; the newcomer a third.
+        let existing = [exemplar(1, [2: 1], at: 1), exemplar(2, [0: 1, 1: 0.1], at: 2), exemplar(3, [0: 1, 1: 0.12], at: 3)]
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [4: 1]), into: existing, maximum: 3) == .addReplacing(id: 2))
+    }
+
+    @Test("of two near-duplicates the older one goes, so the voice stays current")
+    func olderDuplicateGoes() {
+        let existing = [exemplar(1, [0: 1], manual: false, at: 1), exemplar(2, [2: 1], manual: false, at: 2)]
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [0: 1, 1: 0.01], manual: false), into: existing, maximum: 2) == .addReplacing(id: 1))
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [0: 1], manual: false), into: existing, maximum: 2) == .addReplacing(id: 1))
+    }
+
+    @Test("an exemplar named by hand is never dropped for one from a confirmed automatic match")
+    func manualOutranksAutomatic() {
+        let allManual = [exemplar(1, [0: 1], at: 1), exemplar(2, [0: 1, 1: 0.01], at: 2)]
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [4: 1], manual: false), into: allManual, maximum: 2) == .reject)
+
+        let mixed = [exemplar(1, [0: 1], at: 1), exemplar(2, [0: 1, 1: 0.01], at: 2), exemplar(3, [4: 1], manual: false, at: 3)]
+        // The manual pair is the most redundant, yet only the automatic exemplars compete.
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [5: 1], manual: false), into: mixed, maximum: 3) == .addReplacing(id: 3))
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [5: 1], manual: true), into: mixed, maximum: 3) == .addReplacing(id: 3))
+        #expect(VoiceprintExemplars.admit(exemplar(nil, [4: 1, 5: 0.01], manual: false), into: mixed, maximum: 3) == .addReplacing(id: 3))
+    }
+}

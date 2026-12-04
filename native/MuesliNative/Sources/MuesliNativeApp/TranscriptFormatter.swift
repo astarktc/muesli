@@ -71,6 +71,11 @@ enum TranscriptFormatter {
         }.joined(separator: "\n")
     }
 
+    /// Raw diarizer ID → "Speaker 1", "Speaker 2", … as `merge` labels system speakers.
+    static func speakerLabels(for diarizationSegments: [TimedSpeakerSegment]) -> [String: String] {
+        speakerLabelMap(for: diarizationSegments, prefix: "Speaker")
+    }
+
     /// Raw diarizer ID → "<prefix> 1", "<prefix> 2", … in first-appearance order.
     private static func speakerLabelMap(
         for diarizationSegments: [TimedSpeakerSegment],

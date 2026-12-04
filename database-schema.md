@@ -576,6 +576,30 @@ transaction, readers treat a missing table as empty, and it has no foreign key
 | `line_times` | JSON array of the timestamps of the speaker's lines, so two speakers given one name are unnamed separately. |
 | `updated_at` | Unix seconds. |
 
+A live meeting writes one row per system-audio speaker with lines when it
+stops; a resumed meeting numbers its new speakers on from the earlier ones. A
+re-transcription deletes the meeting's rows. Each person's voices are in
+`muesli_voiceprints`, created the same way:
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Integer primary key. |
+| `person_id` | `meeting_people.id` as written; resolved through active merges on read (indexed). |
+| `embedder`, `dimension`, `embedding` | The embedding model, 256, and the L2-normalized float32 little-endian exemplar. Only exemplars of the current embedder are compared. |
+| `channel`, `speech_seconds` | Where and how long the voice was heard (at least 10 s). |
+| `origin` | `manual` (named by hand) or `confirmed` (an automatic match Alex confirmed). An unconfirmed match never becomes an exemplar. |
+| `source_meeting_id`, `source_key` | The meeting speaker it came from; renaming or unnaming that speaker replaces or deletes it. |
+| `created_at` | Unix seconds. |
+
+A person keeps at most 20 exemplars; past that the most redundant one (most
+similar to another of the same person) is dropped, and one named by hand is
+never dropped for a confirmed automatic one (`VoiceprintExemplars`). Voiceprints
+are biometric: they stay in this Mac's `muesli.db`, Send never carries either
+table, and nothing here enters CloudKit, telemetry, exports or logs. A purge
+sweep at launch and after a meeting delete or "Clear all meetings" removes
+speaker rows of deleted or missing meetings and exemplars whose person no
+longer exists; "Forget voice" deletes a person's exemplars.
+
 ### Cotypist typeahead history
 
 Experimental, dev builds only. Written by `DictationStore.recordCotypistSuggestion`
