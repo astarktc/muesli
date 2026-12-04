@@ -96,6 +96,9 @@ extension DictationStore {
     static let speakerSelfTable = "muesli_speaker_self"
     /// Meetings whose backfill scan failed, and how often since their last good scan.
     static let scanFailuresTable = "muesli_speaker_backfill_failures"
+    /// Meetings a scan left without voice samples, queued once to store them
+    /// (`addSampleColumns`); dropped the moment one of their rows is decided.
+    static let sampleRescansTable = "muesli_speaker_sample_rescans"
 
     // MARK: - You
 
@@ -182,9 +185,14 @@ extension DictationStore {
                   !labels.contains(where: MeetingSpeakerLabels.isNameLabel) else { return nil }
             return transcript
         }
-        guard rows.allSatisfy({ $0.channel == mixChannel }),
-              (1..<SpeakerBackfillPolicy.maximumScanFailures).contains(try scanFailures(meetingID: meetingID, db: db))
-        else { return nil }
+        guard rows.allSatisfy({ $0.channel == mixChannel }) else { return nil }
+        let isRetry = (1..<SpeakerBackfillPolicy.maximumScanFailures).contains(try scanFailures(meetingID: meetingID, db: db))
+        // A sample rescan stands only while Alex has decided nothing in the meeting: a row
+        // accepted, rejected or named since the meeting was marked keeps it as it is.
+        let decided: Set<MeetingSpeaker.Assignment> = [.manual, .auto, .confirmed, .rejected]
+        let isSampleRescan = try isMarkedForSampleRescan(meetingID: meetingID, db: db)
+            && !rows.contains { $0.assignment.map(decided.contains) ?? false }
+        guard isRetry || isSampleRescan else { return nil }
         var alignment = transcript
         for row in rows where row.label != row.speakerKey {
             alignment = MeetingSpeakerRewrite.rewrite(alignment, lines: Set(row.lineRefs), label: row.label, to: row.speakerKey).transcript
@@ -201,8 +209,19 @@ extension DictationStore {
     }
 
     static func clearScanFailures(meetingID: Int64, db: OpaquePointer?) throws {
-        guard try tableExists(scanFailuresTable, db: db) else { return }
-        try voiceExecute("DELETE FROM \(scanFailuresTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
+        if try tableExists(scanFailuresTable, db: db) {
+            try voiceExecute("DELETE FROM \(scanFailuresTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
+        }
+        if try tableExists(sampleRescansTable, db: db) {
+            try voiceExecute("DELETE FROM \(sampleRescansTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db)
+        }
+    }
+
+    private static func isMarkedForSampleRescan(meetingID: Int64, db: OpaquePointer?) throws -> Bool {
+        guard try tableExists(sampleRescansTable, db: db) else { return false }
+        return try !voiceRows("SELECT 1 FROM \(sampleRescansTable) WHERE meeting_id = ?", [.integer(meetingID)], db: db) { _ in
+            true
+        }.isEmpty
     }
 
     // MARK: - Recording a meeting's voices
