@@ -77,6 +77,12 @@ extension MuesliController {
         speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
     }
 
+    /// "Not <name>": takes back a name the summary gave this speaker, and only this one.
+    func revertSummaryName(meetingID: Int64, speakerKey: String, expecting label: String) async throws {
+        try await onSpeakerStore { try $0.revertSummaryName(meetingID: meetingID, speakerKey: speakerKey, expecting: label) }
+        speakerNamesDidChange(meetingID: meetingID, transcriptChanged: true)
+    }
+
     /// The stop path's hook (`MeetingSession.meetingSpeakersRecorder`): records the meeting's
     /// call speakers, then its in-room microphone speakers, and returns the transcript to keep.
     /// On a store failure the transcript stays as diarized.
@@ -152,6 +158,8 @@ extension MuesliController {
     func speakerNamesDidChange(meetingID: Int64?, transcriptChanged: Bool) {
         if transcriptChanged { syncAppState() }
         NotificationCenter.default.post(name: .meetingSpeakersDidChange, object: meetingID)
+        // Upstream's record of the labels follows ours (`followRelabel`), so its views reload too.
+        if transcriptChanged { NotificationCenter.default.post(name: .meetingSpeakerAttributionsDidChange, object: meetingID) }
     }
 
     func onSpeakerStore<T: Sendable>(_ operation: @escaping @Sendable (DictationStore) throws -> T) async throws -> T {

@@ -54,8 +54,8 @@ struct MeetingSpeakerNamingTests {
         #expect(MeetingSpeakerLabels.isNameLabel(expected))
     }
 
-    @Test("ordinary text before a colon is not a name label", arguments: [
-        "the plan", "Agenda item 3", "https", "Others", "Speaker 4", "Q3 Plan", "Ada van", "",
+    @Test("ordinary text before a colon, and a word the transcript parser reads as a heading, is not a name label", arguments: [
+        "the plan", "Summary", "Agenda item 3", "https", "Others", "Speaker 4", "Q3 Plan", "Ada van", "",
     ])
     func notNameLabels(text: String) {
         #expect(!MeetingSpeakerLabels.isNameLabel(text))

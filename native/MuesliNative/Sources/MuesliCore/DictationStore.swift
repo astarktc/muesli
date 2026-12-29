@@ -2412,6 +2412,8 @@ public final class DictationStore {
                 db: db
             ) { _ in true }.first ?? false
             guard exists else { return }
+            // Voiceprints patch: before the merges go, which say whose voices these are.
+            try Self.deleteVoices(ofPersonBeingDeleted: normalizedID, db: db)
 
             let affectedMerges = try MeetingChatSQL.rows(
                 "SELECT id FROM meeting_people_merges WHERE target_id = ? OR source_id = ?",

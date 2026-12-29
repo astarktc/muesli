@@ -659,7 +659,8 @@ enum MeetingSpeakerAttributionPipeline {
         payload: MeetingSummaryClient.LLMSpeakerAttributionPayload?,
         rawTranscript: String,
         rosterEntries: [ContactRosterEntry],
-        existingAttributions: [MeetingSpeakerAttribution] = []
+        existingAttributions: [MeetingSpeakerAttribution] = [],
+        closedLabels: Set<String> = []
     ) -> LLMSpeakerApplicationResult {
         guard let payload else {
             return LLMSpeakerApplicationResult(
@@ -729,7 +730,10 @@ enum MeetingSpeakerAttributionPipeline {
         var attributions: [MeetingSpeakerAttribution] = []
         var attributedNamesForParticipants: [String] = []
 
+        // Voiceprints patch: speakers already named by hand or by voice.
+        let closedFoldedLabels = Set(closedLabels.map(foldName))
         for mapping in payload.speakers {
+            guard !closedFoldedLabels.contains(foldName(mapping.label)) else { continue }
             guard mapping.confidence.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "high" else {
                 continue
             }
@@ -928,6 +932,7 @@ enum MeetingSpeakerAttributionPipeline {
         rawTranscript: String,
         rosterEntries: [ContactRosterEntry],
         existingAttributions: [MeetingSpeakerAttribution] = [],
+        closedLabels: Set<String> = [],
         isResumedSegment: Bool,
         segmentStart: Date
     ) -> LLMSpeakerApplicationResult {
@@ -935,7 +940,8 @@ enum MeetingSpeakerAttributionPipeline {
             payload: payload,
             rawTranscript: rawTranscript,
             rosterEntries: rosterEntries,
-            existingAttributions: isResumedSegment ? [] : existingAttributions
+            existingAttributions: isResumedSegment ? [] : existingAttributions,
+            closedLabels: closedLabels
         )
         guard isResumedSegment, !existingAttributions.isEmpty, !applied.attributions.isEmpty else {
             return applied

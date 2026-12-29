@@ -7822,11 +7822,16 @@ public final class MuesliController: NSObject {
                 let outcome = await Task.detached(priority: .utility) { () -> SpeakerAttributionPersistenceOutcome in
                     let store = DictationStore(databaseURL: databaseURL)
                     let existingAttributions = (try? store.listMeetingSpeakerAttributions(meetingID: targetMeetingID)) ?? []
+                    // Voiceprints patch: without knowing which names to keep, keep them all.
+                    guard let closedLabels = try? store.speakerLabelsClosedToSummary(meetingID: targetMeetingID) else {
+                        return SpeakerAttributionPersistenceOutcome(committedAttribution: false, addedParticipants: 0)
+                    }
                     let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
                         payload: payload,
                         rawTranscript: expectedRawTranscript,
                         rosterEntries: rosterEntries,
-                        existingAttributions: existingAttributions
+                        existingAttributions: existingAttributions,
+                        closedLabels: closedLabels
                     )
                     let discoveredDrafts = MuesliController.discoveredParticipantDrafts(
                         meetingID: targetMeetingID,
@@ -8254,6 +8259,7 @@ public final class MuesliController: NSObject {
         let databaseURL = dictationStore.resolvedDatabaseURL
         let updated = try await Task.detached(priority: .userInitiated) {
             let store = DictationStore(databaseURL: databaseURL)
+            try store.requireNoNamedSpeaker(labelled: currentLabel, meetingID: meetingID) // Voiceprints patch
             let rewritten = try store.renameMeetingSpeaker(
                 meetingID: meetingID,
                 currentLabel: currentLabel,
@@ -8287,6 +8293,7 @@ public final class MuesliController: NSObject {
         let databaseURL = dictationStore.resolvedDatabaseURL
         let updated = try await Task.detached(priority: .userInitiated) {
             let store = DictationStore(databaseURL: databaseURL)
+            try store.requireNoNamedSpeaker(labelled: currentLabel, meetingID: meetingID) // Voiceprints patch
             let rewritten = try store.rejectMeetingSpeakerAttribution(
                 meetingID: meetingID,
                 currentLabel: currentLabel,

@@ -836,6 +836,15 @@ never a remote speaker's candidate, its voice turns matching in-room speakers
 into "You", and the backfill's one-on-one bootstrap counts invitees besides it.
 A person that no longer exists reads as no one.
 
+Upstream records its own names for speakers (its summary's and its rename
+popover's) in `meeting_speaker_attributions`, by label. When one of ours
+replaces the last line with a label, the rows showing that label take the new
+one as `manual`, so the old name is free for another speaker. The summary never
+renames a label whose row here is `manual`, `auto`, `confirmed` or `rejected`.
+Any other name in the transcript that the summary did not give is kept too, as
+in a received meeting. Deleting a person in People deletes their voiceprints,
+merged-in people's included, in the same transaction.
+
 ### AutoType typeahead history
 
 Experimental, dev builds only. Written by `DictationStore.recordAutoTypeSuggestion`
