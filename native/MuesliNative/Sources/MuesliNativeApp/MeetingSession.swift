@@ -1540,6 +1540,9 @@ final class MeetingSession {
         if let meetingSpeakersRecorder, !speakerObservations.isEmpty || !micSpeakerObservations.isEmpty {
             rawTranscript = await meetingSpeakersRecorder(rawTranscript, speakerObservations, micSpeakerObservations)
         }
+        // Until the summary, only a recognized voice has given a speaker of this recording a name.
+        let voiceNamedLabels = Set(SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
+            .filter { !SpeakerRenameContext.isGenericSpeakerLabel($0) })
 
         let titleManualNotes = await manualNotesProvider?()
         let generatedTitle: String
@@ -1629,6 +1632,7 @@ final class MeetingSession {
                     rawTranscript: rawTranscript,
                     rosterEntries: rosterSnapshot.entries,
                     existingAttributions: rosterSnapshot.existingAttributions,
+                    closedLabels: voiceNamedLabels,
                     isResumedSegment: isResumedSegment,
                     segmentStart: meetingStart
                 )

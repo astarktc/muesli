@@ -168,6 +168,23 @@ extension DictationStore {
         try withChatDatabase { db in try Self.currentSpeakerRows(meetingID: meetingID, db: db) }
     }
 
+    /// The labels upstream's summary must not rename: a speaker named by hand or by voice keeps
+    /// that name, one whose automatic name Alex turned down is not named automatically again
+    /// (upstream closes a label the same way when its own name is reverted), and any other name
+    /// stays unless the summary gave it, as in a meeting sent from the Mac it was named on. A
+    /// name in several segments of a resumed meeting stays too: the summary's record says it gave
+    /// the name, not in which segment.
+    public func speakerLabelsClosedToSummary(meetingID: Int64) throws -> Set<String> {
+        let transcript = try meetingRawTranscript(id: meetingID) ?? ""
+        let segments = transcript.components(separatedBy: "\n— Resumed —\n").map { Set(SpeakerTranscriptRewriter.extractSpeakerLabels(from: $0)) }
+        let summaryNames = Set(try listMeetingSpeakerAttributions(meetingID: meetingID).filter { $0.source != .manual }.map(\.displayName))
+        let names = segments.reduce(into: Set<String>()) { $0.formUnion($1) }.filter { name in
+            !MeetingSpeakerLabels.isBuiltInLabel(name)
+                && (!summaryNames.contains(name) || segments.filter { $0.contains(name) }.count > 1)
+        }
+        return Set(try meetingSpeakers(meetingID: meetingID).filter { $0.isNamed || $0.assignment == .rejected }.map(\.label)).union(names)
+    }
+
     /// The meeting's people (not removed), one entry per person, for the naming picker.
     public func meetingSpeakerPeople(meetingID: Int64) throws -> [MeetingParticipantDraft] {
         try withChatDatabase { db in
@@ -284,6 +301,40 @@ extension DictationStore {
                     score: wasMatch ? row.score : nil, lineRefs: row.lineRefs, now: now, db: db
                 )
                 try Self.removeExemplar(meetingID: meetingID, speakerKey: row.speakerKey, db: db)
+            }
+        }
+    }
+
+    /// Refuses upstream's rename and revert, which rewrite every line with `label`, while one of
+    /// our named speakers carries it: that speaker would lose a name given by hand or by voice.
+    public func requireNoNamedSpeaker(labelled label: String, meetingID: Int64) throws {
+        guard try !meetingSpeakers(meetingID: meetingID).contains(where: { $0.isNamed && $0.label == label })
+        else { throw MeetingSpeakerNamingError.ambiguousSpeaker }
+    }
+
+    /// "Not <name>" for a name upstream's summary gave: this speaker's own lines get its
+    /// diarization label back, whoever else carries the name, and it is not named automatically
+    /// again. Upstream's own revert goes by name and would rewrite every speaker who has it.
+    public func revertSummaryName(meetingID: Int64, speakerKey: String, expecting label: String, now: Date = Date()) throws {
+        try withChatDatabase { db in
+            try Self.voiceTransaction(db: db) {
+                try Self.reconcileSpeakerRows(meetingID: meetingID, db: db)
+                guard try Self.speakerTableExists(db: db),
+                      let row = try Self.speakerRows(meetingID: meetingID, db: db).first(where: { $0.speakerKey == speakerKey })
+                else { throw MeetingSpeakerNamingError.speakerNotFound }
+                guard row.label == label, !row.isNamed else { throw MeetingSpeakerNamingError.proposalChanged }
+                let transcript = try Self.editableTranscript(meetingID: meetingID, db: db)
+                // Upstream keys its row by the label it replaced, after a prefix in a resumed meeting.
+                try Self.voiceExecute("""
+                    DELETE FROM meeting_speaker_attributions
+                    WHERE meeting_id = ? AND display_name = ? AND source != ? AND (speaker_key = ? OR speaker_key LIKE '%:' || ?)
+                    """, [.integer(meetingID), .text(label), .text(SpeakerAttributionSource.manual.rawValue),
+                          .text(speakerKey), .text(speakerKey)], db: db)
+                try relabel(ResolvedSpeaker(row), to: speakerKey, meetingID: meetingID, transcript: transcript, db: db)
+                try Self.upsertSpeaker(
+                    meetingID: meetingID, key: speakerKey, label: speakerKey, channel: row.channel, personID: nil,
+                    assignment: .rejected, score: nil, lineRefs: row.lineRefs, now: now, db: db
+                )
             }
         }
     }
@@ -420,6 +471,16 @@ extension DictationStore {
                 }
                 return ids.count
             }
+        }
+    }
+
+    /// Deletes the voices of a person People is deleting, merged-in people's included: their own
+    /// rows outlive the deletion, so left behind, those voices would still be recognized.
+    static func deleteVoices(ofPersonBeingDeleted personID: String, db: OpaquePointer?) throws {
+        guard try tableExists(voiceprintsTable, db: db) else { return }
+        for (id, stored) in try voiceRows("SELECT id, person_id FROM \(voiceprintsTable)", db: db, map: { ($0.int(0), $0.text(1) ?? "") }) {
+            guard try stored == personID || resolvedPersonID(stored, db: db) == personID else { continue }
+            try voiceExecute("DELETE FROM \(voiceprintsTable) WHERE id = ?", [.integer(id)], db: db)
         }
     }
 
@@ -726,7 +787,24 @@ extension DictationStore {
         guard !lines.isEmpty, result.rewritten.count == lines.count else { throw MeetingSpeakerNamingError.transcriptChanged }
         if result.transcript != transcript {
             try writeTranscript(result.transcript, meetingID: meetingID, db: db)
+            try Self.followRelabel(from: speaker.label, to: newLabel, transcript: result.transcript, meetingID: meetingID, db: db)
         }
+    }
+
+    /// Keeps upstream's own record of who a label is (`meeting_speaker_attributions`, written by
+    /// its rename popover and its summary) on the label the transcript now has. Left on the old
+    /// name, it would keep that name "in use" for the meeting's other speakers. It becomes a
+    /// `manual` one, as upstream's rename makes it, so the next summary leaves the label alone.
+    private static func followRelabel(
+        from oldLabel: String, to newLabel: String, transcript: String, meetingID: Int64, db: OpaquePointer?
+    ) throws {
+        guard MeetingSpeakerRewrite.lines(of: oldLabel, in: transcript).isEmpty else { return }
+        try voiceExecute("""
+            UPDATE meeting_speaker_attributions
+            SET display_name = ?, source = ?, confidence = 1, person_id = NULL, updated_at = ?
+            WHERE meeting_id = ? AND display_name = ?
+            """, [.text(newLabel), .text(SpeakerAttributionSource.manual.rawValue), .real(Date().timeIntervalSince1970),
+                  .integer(meetingID), .text(oldLabel)], db: db)
     }
 
     /// The meeting's rows as its transcript has them now, without storing anything; as stored

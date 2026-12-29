@@ -69,9 +69,11 @@ public enum MeetingSpeakerLabels {
     /// A person's name as a speaker label: one to four words, each starting with a letter that
     /// is not lowercase (lowercase particles allowed between words), made of letters, marks,
     /// apostrophes, hyphens and periods, at most 32 characters, and not a built-in label.
-    /// Digits, colons and lowercase starts are what keep ordinary text out of it.
+    /// Digits, colons and lowercase starts are what keep ordinary text out of it. It must also
+    /// pass the transcript parser's own rule, so every name written renders as a speaker.
     public static func isNameLabel(_ label: String) -> Bool {
-        guard !label.isEmpty, label.count <= maximumLength, !isBuiltInLabel(label) else { return false }
+        guard !label.isEmpty, label.count <= maximumLength, !isBuiltInLabel(label),
+              SpeakerTranscriptRewriter.isLikelySpeakerLabel(label) else { return false }
         let words = label.split(separator: " ", omittingEmptySubsequences: false)
         guard (1...maximumNameWords).contains(words.count) else { return false }
         for (index, word) in words.enumerated() {
@@ -85,11 +87,10 @@ public enum MeetingSpeakerLabels {
         return true
     }
 
-    /// The transcript view's rule: built-in labels anywhere, and name labels on timestamped
-    /// speaker lines only, where Muesli itself writes every speaker. An untimestamped line such
-    /// as "Product: launch moved" stays plain text.
-    public static func isSpeakerLabel(_ label: String, timestamped: Bool) -> Bool {
-        isBuiltInLabel(label) || (timestamped && isNameLabel(label))
+    /// The transcript parser's rule for a timestamped line, where Muesli itself writes every
+    /// speaker: a label of ours, or any name upstream's rename or summary may have written.
+    public static func isSpeakerLabel(_ label: String) -> Bool {
+        SpeakerTranscriptRewriter.isLikelySpeakerLabel(label)
     }
 
     /// A person's display name made into a name label, or nil when nothing usable remains.
@@ -177,7 +178,7 @@ public enum MeetingSpeakerRewrite {
     /// Every timestamped line whose label passes the transcript view's speaker rule.
     public static func speakerLines(in transcript: String) -> [SpeakerLine] {
         prefixedLines(in: transcript).compactMap { line in
-            guard MeetingSpeakerLabels.isSpeakerLabel(line.label, timestamped: true) else { return nil }
+            guard MeetingSpeakerLabels.isSpeakerLabel(line.label) else { return nil }
             return SpeakerLine(timestamp: line.ref.timestamp, label: line.label, ref: line.ref)
         }
     }

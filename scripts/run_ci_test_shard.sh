@@ -371,6 +371,7 @@ case "${shard}" in
       SpeakerBackfillChecksTests
       SpeakerBackfillRunnerTests
       MeetingSpeakerOwnVoiceTests
+      MeetingSpeakerSummaryNamingTests
       MeetingSystemAudioTrackTests
       MeetingSummaryBackendTests
       MeetingResummarizationPolicyTests

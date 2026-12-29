@@ -97,6 +97,10 @@ final class MeetingSpeakerNamingModel {
         perform { try await $0.unnameMeetingSpeaker(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, expecting: speaker.personID) }
     }
 
+    func revertSummaryName(_ speaker: MeetingSpeaker) {
+        perform { try await $0.revertSummaryName(meetingID: speaker.meetingID, speakerKey: speaker.speakerKey, expecting: speaker.label) }
+    }
+
     func askToForgetVoice(of speaker: MeetingSpeaker) {
         guard let personID = speaker.personID else { return }
         Task {
@@ -132,6 +136,8 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
     let line: MeetingSpeakerRewrite.LineRef?
     let model: MeetingSpeakerNamingModel?
     let isEnabled: Bool
+    /// Upstream's summary gave the label its name.
+    var isSummaryNamed = false
 
     func body(content: Content) -> some View {
         if let model, isEnabled, let label = message.speaker, model.canName(label: label, line: line) {
@@ -154,6 +160,7 @@ struct MeetingSpeakerBubbleMenu: ViewModifier {
                         Divider()
                     }
                     Button("Name \(label)…") { model.name(label: label, line: line) }
+                    if let speaker, isSummaryNamed { Button("Not \(label)") { model.revertSummaryName(speaker) } }
                     if MeetingSpeakerNamingModel.isInRoom(label) {
                         Button("This Is Me") { model.markAsMe(label: label, line: line) }
                     }
@@ -185,6 +192,11 @@ struct MeetingSpeakerNamingHost: ViewModifier {
                     await model.reload()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakersDidChange)) { notification in
+                    guard notification.object == nil || notification.object as? Int64 == meetingID else { return }
+                    Task { await model.reload() }
+                }
+                // Upstream's rename and summary change labels under the speakers too.
+                .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakerAttributionsDidChange)) { notification in
                     guard notification.object == nil || notification.object as? Int64 == meetingID else { return }
                     Task { await model.reload() }
                 }

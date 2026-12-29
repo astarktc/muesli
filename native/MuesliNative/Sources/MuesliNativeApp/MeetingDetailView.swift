@@ -3009,6 +3009,15 @@ private struct MeetingTranscriptView: View {
                                 requiresUntimestampedRecognition: untimestampedLabels.contains(speaker)
                             )
                         }
+                        // Voiceprints patch: a speaker we can name (`canName`) is named through our
+                        // sheet, which links the person and learns any voice we hold; upstream's
+                        // popover only rewrites the label, so it keeps the other labels.
+                        let line = speakerLines[message.id]
+                        let onNameSpeaker: (() -> Void)? = message.speaker.flatMap { label in
+                            guard speakerNamingEnabled, line != nil, let speakerNames,
+                                  speakerNames.canName(label: label, line: line) else { return nil }
+                            return { speakerNames.name(label: label, line: line) }
+                        }
                         TranscriptChatBubble(
                             message: message,
                             renameContext: speakerDescriptor?.context,
@@ -3036,9 +3045,11 @@ private struct MeetingTranscriptView: View {
                                         speakerKey: descriptor.attribution?.speakerKey
                                     )
                                 }
-                            }
+                            },
+                            onNameSpeaker: onNameSpeaker
                         )
-                        .modifier(MeetingSpeakerBubbleMenu(message: message, line: speakerLines[message.id], model: speakerNames, isEnabled: speakerNamingEnabled))
+                        .modifier(MeetingSpeakerBubbleMenu(message: message, line: line, model: speakerNames, isEnabled: speakerNamingEnabled,
+                                                           isSummaryNamed: speakerDescriptor?.context.canReject == true))
                         .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
                         .id(message.id)
                     }
@@ -3210,6 +3221,8 @@ struct TranscriptChatBubble: View {
     var isRenameDisabled: Bool = false
     var onRenameSpeaker: ((String, String?, Bool) -> Void)? = nil
     var onRejectSpeaker: (() -> Void)? = nil
+    /// Voiceprints patch: names the speaker instead of the rename popover, when given.
+    var onNameSpeaker: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringSpeaker = false
@@ -3257,7 +3270,7 @@ struct TranscriptChatBubble: View {
             HStack(alignment: .center, spacing: 6) {
                 Button {
                     guard !isRenameDisabled else { return }
-                    showRenamePopover = true
+                    if let onNameSpeaker { onNameSpeaker() } else { showRenamePopover = true }
                 } label: {
                     HStack(spacing: 4) {
                         Text(speaker)
