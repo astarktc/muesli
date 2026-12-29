@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import MuesliCore
 
@@ -154,6 +155,86 @@ struct MeetingTransferTests {
 
         let origin = try #require(try fixture.receiver.store.meetingTransferOrigins().first { $0.localMeetingID == receipt.meetingID })
         #expect(origin.originName == "Studio Mac")
+    }
+
+    @Test("separate and previous notes arrive as they are, with the images they show; a damaged image is refused")
+    func notesLayoutAndImagesArrive() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let shown = UUID().uuidString, gone = UUID().uuidString, unrelated = UUID().uuidString
+        let senderImages = fixture.sender.supportDirectory.appendingPathComponent("Meeting Note Images", isDirectory: true)
+        try FileManager.default.createDirectory(at: senderImages, withIntermediateDirectories: true)
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3])
+        try png.write(to: senderImages.appendingPathComponent("\(shown).image"))
+        try Data([9]).write(to: senderImages.appendingPathComponent("\(unrelated).image"))
+        let senderID = try makeSenderMeeting(fixture)
+        let notes = "Budget ![Image](muesli-note-image:\(shown)?width=320) and ![Image](muesli-note-image:\(gone))"
+        try fixture.sender.store.updateMeetingManualNotes(id: senderID, manualNotes: notes)
+        // A meeting from before separate notes: its first replacement summary moves it over and
+        // keeps the old document.
+        var db: OpaquePointer?
+        try #require(sqlite3_open(fixture.sender.store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "UPDATE meetings SET notes_layout_version = 0 WHERE id = \(senderID)", nil, nil, nil) == SQLITE_OK)
+        try fixture.sender.store.updateMeetingSummary(
+            id: senderID, title: "Quarterly planning", formattedNotes: "## Summary\nNew.", selectedTemplateID: "t",
+            selectedTemplateName: "Standup", selectedTemplateKind: .builtin, selectedTemplatePrompt: ""
+        )
+        let sent = try #require(try fixture.sender.store.meeting(id: senderID))
+        try #require(sent.hasSeparateUserNotes && sent.previousNotes != nil)
+
+        let bundle = try fixture.export(senderID)
+        let receipt = try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: false)
+
+        let received = try #require(try fixture.receiver.store.meeting(id: receipt.meetingID))
+        #expect(received.hasSeparateUserNotes)
+        #expect(received.previousNotes == sent.previousNotes)
+        #expect(received.manualNotes == sent.manualNotes)
+        #expect(received.formattedNotes == "## Summary\nNew.")
+        let receiverImages = fixture.receiver.supportDirectory.appendingPathComponent("Meeting Note Images", isDirectory: true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: receiverImages.path) == ["\(shown).image"])
+        #expect(try Data(contentsOf: receiverImages.appendingPathComponent("\(shown).image")) == png)
+
+        // A damaged copy here is repaired by the next send; a damaged one in the bundle is refused.
+        try Data([7]).write(to: receiverImages.appendingPathComponent("\(shown).image"))
+        _ = try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: true)
+        #expect(try Data(contentsOf: receiverImages.appendingPathComponent("\(shown).image")) == png)
+        try Data([0]).write(to: bundle.appendingPathComponent("\(shown).image"))
+        #expect(throws: MeetingTransferError.noteImageMismatch) {
+            try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: true)
+        }
+    }
+
+    @Test("someone a summary found, removed on the receiver, is not added again by its next summary")
+    func foundParticipantStaysRemoved() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        func kimFound(in meetingID: Int64) -> MeetingParticipantDraft {
+            MeetingParticipantDraft(participantIdentifier: "ocr:meeting:\(meetingID):name:kim-example", displayName: "Kim Example")
+        }
+        try #require(try fixture.sender.store.attachDiscoveredMeetingParticipants(meetingID: senderID, participants: [kimFound(in: senderID)]) == 1)
+        let store = fixture.receiver.store
+        let id = try fixture.receiverService().receive(bundleAt: try fixture.export(senderID), replaceExisting: false).meetingID
+        let kim = try #require(try store.listMeetingParticipants(meetingID: id).first { $0.displayName == "Kim Example" })
+        #expect(!kim.participantIdentifier.contains("kim"), "the sender's identifier stays on the sender")
+
+        try store.removeMeetingParticipant(meetingID: id, participantIdentifier: kim.participantIdentifier)
+        #expect(try store.attachDiscoveredMeetingParticipants(meetingID: id, participants: [kimFound(in: id)]) == 0)
+    }
+
+    @Test("a replace drops the receiver's speaker attributions of the transcript it replaces")
+    func replaceDropsStaleAttributions() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let senderID = try makeSenderMeeting(fixture)
+        let bundle = try fixture.export(senderID)
+        let id = try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: false).meetingID
+        try fixture.receiver.store.renameMeetingSpeaker(meetingID: id, currentLabel: "Speaker 2", newLabel: "Dana Example")
+        try #require(try fixture.receiver.store.listMeetingSpeakerAttributions(meetingID: id).count == 1)
+
+        _ = try fixture.receiverService().receive(bundleAt: bundle, replaceExisting: true)
+        #expect(try fixture.receiver.store.listMeetingSpeakerAttributions(meetingID: id).isEmpty)
     }
 
     @Test("a re-send is refused unless replacing, and a replace updates the same meeting in place")

@@ -338,6 +338,14 @@ meeting's snapshots under the same identifiers and resolves to the same people;
 a person the sender removed keeps its identity but has no visible meeting
 there, as after a local removal.
 
+The note documents travel with their layout (`notes_layout_version`,
+`previous_notes`), and with every image they show: the bundle carries the file
+under its own name and the receiver copies it into `Meeting Note Images/`,
+unless it is already there. An image whose file is gone on the sender is left
+out (transfer format 4). `meeting_speaker_attributions` stays local: the names
+are in the transcript, and a replace deletes the receiver's rows for the
+transcript it replaces.
+
 ## Storage rules at a glance
 
 - SQLite foreign keys are enabled, the journal mode is WAL, and connections use
