@@ -55,7 +55,7 @@ extension DictationStore {
                    selected_template_name, selected_template_kind, selected_template_prompt,
                    calendar_event_id, calendar_occurrence_key, calendar_source, calendar_id,
                    calendar_series_id, calendar_occurrence_start, visual_context,
-                   saved_recording_path, folder_id
+                   saved_recording_path, folder_id, notes_layout_version, previous_notes
             FROM meetings WHERE id = ? AND deleted_at IS NULL
             """
             let statement = try Self.transferPrepare(sql, db: db)
@@ -91,7 +91,9 @@ extension DictationStore {
                 calendarSeriesID: optional(18),
                 calendarOccurrenceStart: sqlite3_column_type(statement, 19) == SQLITE_NULL
                     ? nil : sqlite3_column_double(statement, 19),
-                visualContext: optional(20)
+                visualContext: optional(20),
+                notesLayoutVersion: Int(sqlite3_column_int64(statement, 23)),
+                previousNotes: optional(24)
             )
             let recordingPath = optional(21)
             let folderID: Int64? = sqlite3_column_type(statement, 22) == SQLITE_NULL
@@ -216,6 +218,11 @@ extension DictationStore {
                 defer { sqlite3_finalize(clear) }
                 sqlite3_bind_int64(clear, 1, meetingID)
                 guard sqlite3_step(clear) == SQLITE_DONE else { throw Self.transferError(db) }
+                // Upstream's speaker attributions describe the transcript just replaced.
+                let attributions = try Self.transferPrepare("DELETE FROM meeting_speaker_attributions WHERE meeting_id = ?", db: db)
+                defer { sqlite3_finalize(attributions) }
+                sqlite3_bind_int64(attributions, 1, meetingID)
+                guard sqlite3_step(attributions) == SQLITE_DONE else { throw Self.transferError(db) }
             } else {
                 meetingID = try Self.transferInsertMeeting(
                     manifest.meeting, folderID: senderFolderID, savedRecordingPath: recordingPath, now: now, db: db
@@ -404,7 +411,7 @@ extension DictationStore {
         "selected_template_name", "selected_template_kind", "selected_template_prompt",
         "calendar_event_id", "calendar_occurrence_key", "calendar_source", "calendar_id",
         "calendar_series_id", "calendar_occurrence_start", "visual_context", "saved_recording_path",
-        "folder_id", "updated_at",
+        "folder_id", "updated_at", "notes_layout_version", "previous_notes",
     ]
 
     private static func transferBindMeeting(
@@ -442,6 +449,8 @@ extension DictationStore {
         transferBind(savedRecordingPath, 22, statement)
         transferBind(folderID, 23, statement)
         sqlite3_bind_double(statement, 24, now.timeIntervalSince1970)
+        sqlite3_bind_int64(statement, 25, meeting.notesLayoutVersion == 1 ? 1 : 0)
+        transferBind(meeting.previousNotes, 26, statement)
     }
 
     private static func transferInsertMeeting(

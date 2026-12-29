@@ -43,6 +43,11 @@ public struct MeetingTransferManifest: Codable, Equatable, Sendable {
         public var calendarSeriesID: String?
         public var calendarOccurrenceStart: Double?
         public var visualContext: String?
+        /// Upstream's note layout: 1 keeps the user's notes apart from the summary, 0 is the
+        /// older combined document.
+        public var notesLayoutVersion: Int
+        /// The user's notes from before the meeting moved to layout 1.
+        public var previousNotes: String?
     }
 
     /// One source snapshot of a person in the meeting, as `meeting_participants` holds it. The
@@ -59,6 +64,14 @@ public struct MeetingTransferManifest: Codable, Equatable, Sendable {
         /// Snapshots with the same value are one person on the sender: an opaque id of the
         /// sender's person, the same for every meeting sent, never the person id itself.
         public var person: String
+    }
+
+    /// An image the meeting's notes show, under the sender's file name (`<UUID>.image` or, from
+    /// older builds, `<UUID>.jpg`), which the notes refer to by its UUID.
+    public struct NoteImage: Codable, Equatable, Sendable {
+        public var fileName: String
+        public var byteCount: Int64
+        public var sha256: String
     }
 
     public struct Recording: Codable, Equatable, Sendable {
@@ -79,6 +92,7 @@ public struct MeetingTransferManifest: Codable, Equatable, Sendable {
     public var folderPath: [String]
     public var participants: [Participant]
     public var recording: Recording?
+    public var noteImages: [NoteImage]
 }
 
 public enum MeetingTransferError: Error, LocalizedError, Equatable {
@@ -89,6 +103,7 @@ public enum MeetingTransferError: Error, LocalizedError, Equatable {
     case incompatibleFormat(receiver: Int, sender: Int)
     case invalidBundle(String)
     case recordingMismatch
+    case noteImageMismatch
     /// The receiving Mac is recording, resuming or transcribing the meeting a replace targets.
     case meetingBusy(title: String, receiverName: String)
 
@@ -106,6 +121,8 @@ public enum MeetingTransferError: Error, LocalizedError, Equatable {
             return "The meeting could not be read: \(detail)"
         case .recordingMismatch:
             return "The recording did not arrive intact. Send the meeting again."
+        case .noteImageMismatch:
+            return "An image in the notes did not arrive intact. Send the meeting again."
         case .meetingBusy(let title, let receiverName):
             return "“\(title)” is busy on \(receiverName): it is recording or being transcribed there. Try again later."
         }
@@ -120,6 +137,7 @@ public enum MeetingTransferError: Error, LocalizedError, Equatable {
         case .incompatibleFormat: return "incompatible_format"
         case .invalidBundle: return "invalid_bundle"
         case .recordingMismatch: return "recording_mismatch"
+        case .noteImageMismatch: return "note_image_mismatch"
         case .meetingBusy: return "meeting_busy"
         }
     }
@@ -129,7 +147,8 @@ public enum MeetingTransfer {
     /// Bump whenever the manifest's shape or meaning changes.
     /// 3: a participant's `person` is an opaque id of the sender's person, and every identifier
     /// but a calendar attendee's is an opaque id of its own source snapshot.
-    public static let formatVersion = 3
+    /// 4: the note layout, the notes from before it, and the images the notes show.
+    public static let formatVersion = 4
     public static let manifestFileName = "meeting.json"
 
     static func encoder() -> JSONEncoder {
@@ -195,7 +214,10 @@ public enum MeetingTransfer {
             meeting: snapshot.meeting,
             folderPath: snapshot.folderPath,
             participants: portableParticipants(snapshot.participants),
-            recording: recording
+            recording: recording,
+            noteImages: try MeetingTransferNoteImages.export(
+                shownIn: snapshot.meeting, from: store.resolvedDatabaseURL.deletingLastPathComponent(), into: directory
+            )
         )
         try encoder().encode(manifest).write(to: directory.appendingPathComponent(manifestFileName), options: .atomic)
         return manifest
@@ -225,7 +247,7 @@ public enum MeetingTransfer {
     /// The participants as they leave this Mac. A calendar attendee's identifier (`email:`,
     /// `calendar:`) means the same person on any Mac and travels as is. Every other identifier is
     /// local to this Mac (a Contacts identifier, a People identity picked for the meeting, a typed
-    /// name) and travels as an opaque id of that snapshot, so each source keeps its own row on
+    /// name, someone a summary found) and travels as an opaque id of that snapshot, so each source keeps its own row on
     /// the receiver and a re-send updates the same rows. `person` is an opaque id of this Mac's
     /// person, the same for every meeting sent, so the receiver groups the snapshots into one
     /// person of its own, here and across meetings. Person ids and Contacts identifiers never
@@ -238,7 +260,10 @@ public enum MeetingTransfer {
             // A snapshot without a person (none after upstream's backfill) is a person of its own.
             copy.person = opaqueIdentifier(for: personID ?? participant.identifier)
             if !isPortableIdentifier(participant.identifier) {
-                copy.identifier = opaqueIdentifier(for: "source|" + participant.identifier)
+                // `ocr:` marks someone a summary found: removing them must hold on the receiver
+                // too, where the next summary would otherwise add them again.
+                copy.identifier = (participant.identifier.hasPrefix("ocr:") ? "ocr:" : "")
+                    + opaqueIdentifier(for: "source|" + participant.identifier)
             }
             return copy
         }
@@ -313,6 +338,9 @@ public struct MeetingTransferReceiver {
     public func receive(bundleAt directory: URL, replaceExisting: Bool, now: Date = Date()) throws -> MeetingTransferReceipt {
         let manifest = try MeetingTransfer.readManifest(in: directory)
         let bundledRecording = try verifiedRecording(manifest.recording, in: directory)
+        // Placed before the meeting: an image left behind by a failed import is unreferenced
+        // and harmless, and the retry finds it in place.
+        try MeetingTransferNoteImages.place(manifest.noteImages, from: directory, into: supportDirectory)
         let placedRecording = try bundledRecording.map { try placeRecording($0, original: manifest.recording!.originalFileName) }
 
         let outcome: DictationStore.MeetingTransferReceiveOutcome
